@@ -51,6 +51,9 @@ extern "C" {
 #include "gui/menu_manager.hpp"
 #include "gui/notification.hpp"
 #include "math/random.hpp"
+#include "netplay/net_selftest.hpp"
+#include "netplay/net_session.hpp"
+#include "netplay/net_status_screen.hpp"
 #include "netplay/replay.hpp"
 #include "netplay/sync_mode.hpp"
 #include "object/player.hpp"
@@ -586,7 +589,13 @@ Main::launch_game(const CommandLineArguments& args)
       throw std::runtime_error("--record-replay and --play-replay need a level file to play");
 
     if (args.record_replay)
-      netplay::ReplaySystem::get().configure(netplay::ReplaySystem::Mode::RECORD, *args.record_replay);
+    {
+      auto& replay = netplay::ReplaySystem::get();
+      replay.configure(netplay::ReplaySystem::Mode::RECORD, *args.record_replay);
+      replay.set_bot(args.replay_bot);
+      if (args.replay_max_steps && *args.replay_max_steps > 0)
+        replay.set_max_steps(static_cast<uint64_t>(*args.replay_max_steps));
+    }
     else
       netplay::ReplaySystem::get().configure(netplay::ReplaySystem::Mode::PLAYBACK, *args.play_replay);
     netplay::set_sync_mode(true);
@@ -763,6 +772,19 @@ Main::launch_game(const CommandLineArguments& args)
     {
       m_screen_manager->push_screen(std::make_unique<Editor>());
     }
+    else if (args.netplay_host || args.netplay_join)
+    {
+      // Network test screen (Phase 1). The lobby replaces this in Phase 3.
+      auto session = std::make_unique<netplay::NetSession>();
+      const uint16_t port = static_cast<uint16_t>(args.netplay_port.value_or(netplay::DEFAULT_PORT));
+      const std::string name = args.netplay_name.value_or(args.netplay_host ? "Host" : "Player");
+      const int local_players = m_input_manager->get_num_users();
+      if (args.netplay_host)
+        session->host(port, name, local_players);
+      else
+        session->join(*args.netplay_join, port, name, local_players);
+      m_screen_manager->push_screen(std::make_unique<netplay::NetStatusScreen>(std::move(session)));
+    }
     else
     {
       m_screen_manager->push_screen(std::make_unique<TitleScreen>(*m_savegame, g_config->is_christmas()));
@@ -834,6 +856,10 @@ Main::run(int argc, char** argv)
       std::cout << "Error: " << err.what() << std::endl;
       return EXIT_FAILURE;
     }
+
+    // Needs no window, data or config: run it and exit.
+    if (args.netplay_selftest)
+      return netplay::run_net_selftest("netplay-selftest.result.txt");
 
 #ifdef __ANDROID__
     m_physfs_subsystem.reset(new PhysfsSubsystem(argv[0], args.datadir, SDL_GetAndroidExternalStoragePath()));

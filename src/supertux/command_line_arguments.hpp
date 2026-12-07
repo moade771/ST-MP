@@ -83,6 +83,19 @@ public:
   std::optional<std::string> record_replay;
   /** Play back and verify this replay file. */
   std::optional<std::string> play_replay;
+  /** Let a bot play while recording. */
+  bool replay_bot;
+  /** Stop recording after this many steps. */
+  std::optional<int> replay_max_steps;
+
+  /** Run the netplay self-test and exit. */
+  bool netplay_selftest;
+  /** Host a netplay session (network test screen). */
+  bool netplay_host;
+  /** Join a netplay session at this address (network test screen). */
+  std::optional<std::string> netplay_join;
+  std::optional<int> netplay_port;
+  std::optional<std::string> netplay_name;
   bool log_tinygettext;
 
   // std::optional<std::string> locale;

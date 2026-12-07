@@ -1,0 +1,184 @@
+//  SuperTux - Netplay
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+/**
+ * The netplay wire format.
+ *
+ * Topology: one machine hosts, the others join it (a star). Clients only
+ * ever talk to the host, and the host relays to everyone. This means only
+ * the host needs a reachable port, which keeps internet play simple.
+ *
+ * Every message starts with a one-byte MessageType, followed by fields in
+ * little-endian order. Strings are a u16 length plus UTF-8 bytes.
+ */
+namespace netplay {
+
+/** Default UDP port. */
+constexpr uint16_t DEFAULT_PORT = 3474;
+
+/** Bump whenever the message format changes. Peers must match exactly. */
+constexpr uint32_t PROTOCOL_VERSION = 1;
+
+/** Identifies a SuperTux netplay HELLO, to reject stray traffic. */
+constexpr uint32_t PROTOCOL_MAGIC = 0x504E5453; // "STNP"
+
+/** Machines in one session, host included. */
+constexpr int MAX_MACHINES = 8;
+
+/** Peer id the host always has. Clients get 1..MAX_MACHINES-1. */
+constexpr uint8_t HOST_PEER_ID = 0;
+
+constexpr size_t MAX_NAME_LENGTH = 32;
+constexpr size_t MAX_CHAT_LENGTH = 200;
+
+/** ENet channels. Each is ordered independently of the others. */
+enum Channel : uint8_t
+{
+  CHANNEL_CONTROL = 0, ///< Handshake, joins/leaves (reliable)
+  CHANNEL_GAME = 1,    ///< Lockstep inputs, from Phase 2 (reliable)
+  CHANNEL_CHAT = 2,    ///< Chat (reliable)
+  CHANNEL_COUNT = 3
+};
+
+enum class MessageType : uint8_t
+{
+  HELLO = 1,         ///< client -> host: who I am, which version I run
+  WELCOME = 2,       ///< host -> client: you are in, here is everyone
+  REJECT = 3,        ///< host -> client: you are not in, and why
+  PEER_JOINED = 4,   ///< host -> clients: someone joined
+  PEER_LEFT = 5,     ///< host -> clients: someone left
+  CHAT = 6           ///< any -> host -> everyone
+};
+
+enum class RejectReason : uint8_t
+{
+  PROTOCOL_MISMATCH = 1, ///< Different netplay protocol version
+  VERSION_MISMATCH = 2,  ///< Different game build (would desync)
+  SESSION_FULL = 3,
+  BAD_HELLO = 4,         ///< Malformed or not a SuperTux client
+  GAME_IN_PROGRESS = 5   ///< Reserved for Phase 3
+};
+
+std::string reject_reason_to_string(RejectReason reason);
+
+/** The game build string peers compare. Builds that differ may desync. */
+std::string local_game_version();
+
+/** One machine in the session, as everyone sees it. */
+struct PeerInfo
+{
+  uint8_t id = 0;
+  std::string name;
+  uint8_t local_players = 1; ///< Players sharing that machine (local co-op)
+};
+
+/** Appends little-endian values to a byte buffer. */
+class ByteWriter final
+{
+public:
+  void u8(uint8_t v);
+  void u16(uint16_t v);
+  void u32(uint32_t v);
+  void str(const std::string& s);
+
+  inline const std::vector<uint8_t>& data() const { return m_data; }
+
+private:
+  std::vector<uint8_t> m_data;
+};
+
+/** Reads little-endian values; any read past the end sets a sticky error. */
+class ByteReader final
+{
+public:
+  ByteReader(const uint8_t* data, size_t size);
+
+  uint8_t u8();
+  uint16_t u16();
+  uint32_t u32();
+  std::string str(size_t max_length);
+
+  inline bool ok() const { return m_ok; }
+  inline bool at_end() const { return m_pos == m_size; }
+
+private:
+  bool need(size_t n);
+
+  const uint8_t* m_data;
+  size_t m_size;
+  size_t m_pos;
+  bool m_ok;
+};
+
+// Message builders and parsers. Parsers return std::nullopt on bad input,
+// so a malformed packet can never crash a peer.
+
+struct HelloMessage
+{
+  uint32_t magic = PROTOCOL_MAGIC;
+  uint32_t protocol_version = PROTOCOL_VERSION;
+  std::string game_version;
+  std::string name;
+  uint8_t local_players = 1;
+};
+
+struct WelcomeMessage
+{
+  uint8_t your_id = 0;
+  std::vector<PeerInfo> peers; ///< Everyone, including the receiver
+};
+
+struct RejectMessage
+{
+  RejectReason reason = RejectReason::BAD_HELLO;
+  std::string detail;
+};
+
+struct ChatMessage
+{
+  uint8_t from = 0;
+  std::string text;
+};
+
+std::vector<uint8_t> encode(const HelloMessage& msg);
+std::vector<uint8_t> encode(const WelcomeMessage& msg);
+std::vector<uint8_t> encode(const RejectMessage& msg);
+std::vector<uint8_t> encode_peer_joined(const PeerInfo& peer);
+std::vector<uint8_t> encode_peer_left(uint8_t id);
+std::vector<uint8_t> encode(const ChatMessage& msg);
+
+/** The type byte of a packet, or nullopt if it is empty or unknown. */
+std::optional<MessageType> peek_type(const uint8_t* data, size_t size);
+
+std::optional<HelloMessage> decode_hello(const uint8_t* data, size_t size);
+std::optional<WelcomeMessage> decode_welcome(const uint8_t* data, size_t size);
+std::optional<RejectMessage> decode_reject(const uint8_t* data, size_t size);
+std::optional<PeerInfo> decode_peer_joined(const uint8_t* data, size_t size);
+std::optional<uint8_t> decode_peer_left(const uint8_t* data, size_t size);
+std::optional<ChatMessage> decode_chat(const uint8_t* data, size_t size);
+
+/** Trims to max_length bytes without splitting a UTF-8 character, and
+    replaces control characters with spaces. */
+std::string sanitize_text(const std::string& text, size_t max_length);
+
+} // namespace netplay

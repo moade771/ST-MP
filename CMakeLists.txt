@@ -163,6 +163,7 @@ endif()
 
 option(ENABLE_OPENGL "Enable OpenGL support" ON)
 option(ENABLE_NETWORKING "Turns on networking features, thus requiring libcurl" ON)
+option(ENABLE_NETPLAY "Enable LAN/online multiplayer, thus requiring ENet" ON)
 
 # CI builds should never rely on this, as system SDL2_TTF has no RAQM support, causing Arabic to not be rendered properly.
 # TODO: SDL3
@@ -205,6 +206,11 @@ if(NOT EMSCRIPTEN)
   if(ENABLE_NETWORKING)
     add_package(TARGET libcurl
       PKG CURL PKG_USE CURL::libcurl PKG_CONFIG libcurl)
+  endif()
+  if(ENABLE_NETPLAY)
+    # vcpkg's enet port exports unofficial::enet::enet; Linux distros ship libenet.pc.
+    add_package(TARGET ENet
+      PKG unofficial-enet PKG_USE unofficial::enet::enet CONFIG PKG_CONFIG libenet)
   endif()
   add_package(TARGET OpenAL
     PKG OpenAL PKG_USE OpenAL::OpenAL CONFIG REQUIRED PKG_CONFIG OpenAL openal)
@@ -250,6 +256,7 @@ set_property(CACHE USE_GL_LIBRARY PROPERTY STRINGS glew libepoxy)
 
 set(HAVE_OPENGL NO)
 set(HAVE_CURL NO)
+set(HAVE_ENET NO)
 set(HAVE_GLEW NO)
 set(HAVE_EPOXY NO)
 if(NOT ENABLE_OPENGL)
@@ -473,6 +480,17 @@ if(NOT EMSCRIPTEN)
   if(ADDPKG_CURL_FOUND AND ENABLE_NETWORKING)
     target_link_libraries(supertux2 PUBLIC libcurl)
     set(HAVE_CURL YES)
+  endif()
+
+  if(ENABLE_NETPLAY AND TARGET ENet)
+    target_link_libraries(supertux2 PUBLIC ENet)
+    if(WIN32)
+      # The vcpkg port only links these for MinGW; MSVC needs them too.
+      target_link_libraries(supertux2 PUBLIC ws2_32 winmm)
+    endif()
+    set(HAVE_ENET YES)
+  elseif(ENABLE_NETPLAY)
+    message(WARNING "ENet not found: building without network multiplayer.")
   endif()
 
   if(HAVE_OPENGL AND NOT ANDROID)

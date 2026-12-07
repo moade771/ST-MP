@@ -1,0 +1,299 @@
+//  SuperTux - Netplay
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#include "netplay/net_selftest.hpp"
+
+#include <chrono>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <sstream>
+#include <vector>
+
+#include "netplay/net_protocol.hpp"
+#include "netplay/net_session.hpp"
+
+namespace netplay {
+
+namespace {
+
+constexpr uint16_t TEST_PORT = 34741;
+constexpr uint16_t UNUSED_PORT = 34799;
+
+class Report final
+{
+public:
+  void check(bool ok, const std::string& what)
+  {
+    m_out << (ok ? "PASS  " : "FAIL  ") << what << "\n";
+    if (ok) ++m_passed; else ++m_failed;
+  }
+
+  void note(const std::string& text) { m_out << "      " << text << "\n"; }
+  void section(const std::string& name) { m_out << "\n== " << name << "\n"; }
+
+  int failed() const { return m_failed; }
+  std::string text() const
+  {
+    std::ostringstream s;
+    s << m_out.str() << "\n" << (m_failed == 0 ? "ALL PASSED" : "FAILURES")
+      << ": " << m_passed << " passed, " << m_failed << " failed\n";
+    return s.str();
+  }
+
+private:
+  std::ostringstream m_out;
+  int m_passed = 0;
+  int m_failed = 0;
+};
+
+/** A session plus every event it has produced so far. */
+struct Node
+{
+  explicit Node(const std::string& label_) : label(label_), session(), log() {}
+
+  std::string label;
+  NetSession session;
+  std::vector<NetSession::Event> log;
+
+  bool saw(NetSession::Event::Type type, std::function<bool(const NetSession::Event&)> match = {}) const
+  {
+    for (const auto& e : log)
+      if (e.type == type && (!match || match(e)))
+        return true;
+    return false;
+  }
+};
+
+/** Polls every node until done() is true or the timeout passes. */
+bool
+pump(std::vector<Node*> nodes, std::function<bool()> done, int timeout_ms)
+{
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    for (Node* n : nodes)
+    {
+      n->session.poll(5);
+      for (auto& e : n->session.take_events())
+        n->log.push_back(std::move(e));
+    }
+    if (done())
+      return true;
+  }
+  return done();
+}
+
+void
+test_protocol(Report& r)
+{
+  r.section("Message format");
+
+  HelloMessage hello;
+  hello.game_version = "1.2.3";
+  hello.name = "Tux";
+  hello.local_players = 2;
+  const auto hello_bytes = encode(hello);
+  const auto hello_back = decode_hello(hello_bytes.data(), hello_bytes.size());
+  r.check(hello_back && hello_back->name == "Tux" && hello_back->game_version == "1.2.3" &&
+          hello_back->local_players == 2 && hello_back->magic == PROTOCOL_MAGIC,
+          "HELLO round-trips");
+
+  WelcomeMessage welcome;
+  welcome.your_id = 3;
+  welcome.peers = { PeerInfo{ 0, "Host", 1 }, PeerInfo{ 3, "Me", 2 } };
+  const auto welcome_bytes = encode(welcome);
+  const auto welcome_back = decode_welcome(welcome_bytes.data(), welcome_bytes.size());
+  r.check(welcome_back && welcome_back->your_id == 3 && welcome_back->peers.size() == 2 &&
+          welcome_back->peers[1].name == "Me" && welcome_back->peers[1].local_players == 2,
+          "WELCOME round-trips");
+
+  ChatMessage chat;
+  chat.from = 5;
+  chat.text = "hello";
+  const auto chat_bytes = encode(chat);
+  const auto chat_back = decode_chat(chat_bytes.data(), chat_bytes.size());
+  r.check(chat_back && chat_back->from == 5 && chat_back->text == "hello", "CHAT round-trips");
+
+  // Every truncation of every message must be rejected, never crash.
+  bool all_truncations_rejected = true;
+  for (size_t len = 0; len < hello_bytes.size(); ++len)
+    if (decode_hello(hello_bytes.data(), len)) all_truncations_rejected = false;
+  for (size_t len = 0; len < welcome_bytes.size(); ++len)
+    if (decode_welcome(welcome_bytes.data(), len)) all_truncations_rejected = false;
+  for (size_t len = 0; len < chat_bytes.size(); ++len)
+    if (decode_chat(chat_bytes.data(), len)) all_truncations_rejected = false;
+  r.check(all_truncations_rejected, "truncated messages are rejected");
+
+  r.check(!decode_hello(chat_bytes.data(), chat_bytes.size()), "wrong message type is rejected");
+
+  const uint8_t junk[] = { 0xFF, 0x01, 0x02 };
+  r.check(!peek_type(junk, sizeof(junk)), "unknown message type is rejected");
+
+  // A WELCOME claiming more peers than allowed.
+  std::vector<uint8_t> huge = { static_cast<uint8_t>(MessageType::WELCOME), 1, 200 };
+  r.check(!decode_welcome(huge.data(), huge.size()), "oversized peer list is rejected");
+
+  r.check(sanitize_text("a\nb\tc", 10) == "a b c", "control characters are replaced");
+  // "é" is two bytes (C3 A9); cutting at 2 bytes must not split it.
+  r.check(sanitize_text("a\xC3\xA9", 2) == "a", "UTF-8 characters are not split");
+}
+
+void
+test_sessions(Report& r)
+{
+  using Type = NetSession::Event::Type;
+
+  r.section("Hosting and joining (loopback)");
+
+  if (!NetSession::is_available())
+  {
+    r.check(false, "this build has networking (ENet)");
+    return;
+  }
+
+  Node host{ "host" }, a{ "A" }, b{ "B" };
+  r.check(host.session.host(TEST_PORT, "Hosty", 1), "host opens port " + std::to_string(TEST_PORT));
+  if (host.session.get_state() != NetSession::State::CONNECTED)
+  {
+    r.note(host.session.get_error());
+    return;
+  }
+
+  r.check(a.session.join("127.0.0.1", TEST_PORT, "Alice", 1), "A starts joining");
+  r.check(b.session.join("localhost", TEST_PORT, "Bob", 2), "B starts joining (by host name)");
+
+  const bool joined = pump({ &host, &a, &b }, [&] {
+    return a.session.get_state() == NetSession::State::CONNECTED &&
+           b.session.get_state() == NetSession::State::CONNECTED &&
+           host.session.get_peers().size() == 3;
+  }, 5000);
+  r.check(joined, "A and B are accepted");
+  if (!joined)
+  {
+    r.note("A: " + a.session.get_error());
+    r.note("B: " + b.session.get_error());
+    return;
+  }
+
+  r.check(a.saw(Type::CONNECTED) && b.saw(Type::CONNECTED), "clients get a CONNECTED event");
+  r.check(host.session.get_local_id() == HOST_PEER_ID, "host has peer id 0");
+  r.check(a.session.get_local_id() != b.session.get_local_id() &&
+          a.session.get_local_id() != HOST_PEER_ID && b.session.get_local_id() != HOST_PEER_ID,
+          "clients get distinct non-zero ids");
+
+  // Everyone eventually sees all three machines (B's join reaches A as PEER_JOINED, or vice versa).
+  const bool lists = pump({ &host, &a, &b }, [&] {
+    return a.session.get_peers().size() == 3 && b.session.get_peers().size() == 3;
+  }, 3000);
+  r.check(lists, "every machine sees all 3 machines");
+  r.check(host.session.get_total_players() == 4 && a.session.get_total_players() == 4,
+          "total players counts local co-op (1 + 1 + 2 = 4)");
+
+  bool names_ok = false;
+  for (const auto& p : a.session.get_peers())
+    if (p.info.id == HOST_PEER_ID && p.info.name == "Hosty")
+      names_ok = true;
+  r.check(names_ok, "clients see the host's name");
+
+  r.section("Chat");
+  const uint8_t a_id = a.session.get_local_id();
+  a.session.send_chat("hello from A");
+  auto from_a = [&](const NetSession::Event& e) { return e.peer_id == a_id && e.text == "hello from A"; };
+  const bool chat_ok = pump({ &host, &a, &b }, [&] {
+    return host.saw(Type::CHAT, from_a) && a.saw(Type::CHAT, from_a) && b.saw(Type::CHAT, from_a);
+  }, 3000);
+  r.check(chat_ok, "A's chat reaches the host, B, and comes back to A");
+
+  host.session.send_chat("hello from host");
+  auto from_host = [&](const NetSession::Event& e) { return e.peer_id == HOST_PEER_ID && e.text == "hello from host"; };
+  r.check(pump({ &host, &a, &b }, [&] { return a.saw(Type::CHAT, from_host) && b.saw(Type::CHAT, from_host); }, 3000),
+          "host's chat reaches both clients");
+
+  r.section("Leaving");
+  const uint8_t b_id = b.session.get_local_id();
+  b.session.close();
+  auto b_left = [&](const NetSession::Event& e) { return e.peer_id == b_id; };
+  const bool left_ok = pump({ &host, &a }, [&] {
+    return host.saw(Type::PEER_LEFT, b_left) && a.saw(Type::PEER_LEFT, b_left);
+  }, 5000);
+  r.check(left_ok, "host and A are told that B left");
+  r.check(host.session.get_peers().size() == 2 && a.session.get_peers().size() == 2,
+          "B is gone from everyone's list");
+
+  r.section("Rejections");
+
+  Node wrong_game{ "wrong game" };
+  wrong_game.session.override_versions(std::nullopt, std::string("0.0.0-other-build"));
+  wrong_game.session.join("127.0.0.1", TEST_PORT, "Mallory", 1);
+  pump({ &host, &a, &wrong_game }, [&] { return wrong_game.session.get_state() == NetSession::State::FAILED; }, 5000);
+  r.check(wrong_game.saw(Type::REJECTED) &&
+          wrong_game.session.get_error().find("different game version") != std::string::npos,
+          "a different game version is refused");
+  r.note(wrong_game.session.get_error());
+
+  Node wrong_protocol{ "wrong protocol" };
+  wrong_protocol.session.override_versions(PROTOCOL_VERSION + 100, std::nullopt);
+  wrong_protocol.session.join("127.0.0.1", TEST_PORT, "Old", 1);
+  pump({ &host, &a, &wrong_protocol }, [&] { return wrong_protocol.session.get_state() == NetSession::State::FAILED; }, 5000);
+  r.check(wrong_protocol.saw(Type::REJECTED) &&
+          wrong_protocol.session.get_error().find("protocol") != std::string::npos,
+          "a different protocol version is refused");
+
+  host.session.set_max_machines(2); // Host + A: already full.
+  Node late{ "late" };
+  late.session.join("127.0.0.1", TEST_PORT, "Late", 1);
+  pump({ &host, &a, &late }, [&] { return late.session.get_state() == NetSession::State::FAILED; }, 5000);
+  r.check(late.saw(Type::REJECTED) && late.session.get_error().find("full") != std::string::npos,
+          "a full session refuses new machines");
+
+  // Let the rejected connections finish disconnecting, then check nothing leaked.
+  pump({ &host, &a, &wrong_game, &wrong_protocol, &late }, [] { return false; }, 300);
+  r.check(host.session.get_peers().size() == 2, "rejected joiners never appear in the list");
+
+  Node nobody{ "nobody" };
+  nobody.session.join("127.0.0.1", UNUSED_PORT, "Lost", 1);
+  pump({ &nobody }, [&] { return nobody.session.get_state() == NetSession::State::FAILED; }, 15000);
+  r.check(nobody.session.get_state() == NetSession::State::FAILED &&
+          nobody.session.get_error().find("reach") != std::string::npos,
+          "joining a port nobody hosts on fails with a clear error");
+
+  r.section("Host leaving");
+  host.session.close();
+  const bool closed = pump({ &a }, [&] { return a.saw(Type::DISCONNECTED); }, 10000);
+  r.check(closed && a.session.get_state() == NetSession::State::CLOSED,
+          "clients are told when the host closes the session");
+}
+
+} // namespace
+
+int
+run_net_selftest(const std::string& result_path)
+{
+  Report report;
+  test_protocol(report);
+  test_sessions(report);
+
+  const std::string text = report.text();
+  std::cout << text << std::flush;
+
+  std::ofstream out(result_path, std::ios::trunc);
+  if (out)
+    out << text;
+
+  return report.failed() == 0 ? 0 : 1;
+}
+
+} // namespace netplay

@@ -25,6 +25,7 @@
 #cmakedefine FLATPAK
 
 #cmakedefine HAVE_CURL
+#cmakedefine HAVE_ENET
 #cmakedefine ENABLE_NETWORKING
 
 #if defined(HAVE_CURL) && defined(ENABLE_NETWORKING)

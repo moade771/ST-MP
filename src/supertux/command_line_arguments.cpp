@@ -53,6 +53,13 @@ CommandLineArguments::CommandLineArguments() :
   resave(),
   record_replay(),
   play_replay(),
+  replay_bot(false),
+  replay_max_steps(),
+  netplay_selftest(false),
+  netplay_host(false),
+  netplay_join(),
+  netplay_port(),
+  netplay_name(),
   log_tinygettext(false)
 {
 }
@@ -128,6 +135,15 @@ CommandLineArguments::print_help(const char* arg0) const
     << _("  --spawnpoint SPAWNPOINT      Spawn Tux at SPAWNPOINT\n") << "\n"
     << "  --record-replay FILE         Record inputs and state checksums while playing the given level" << "\n"
     << "  --play-replay FILE           Replay FILE on the given level and check it plays out identically" << "\n"
+    << "  --replay-bot                 While recording, let a bot press the buttons" << "\n"
+    << "  --replay-max-steps N         Stop recording after N game steps (66.7 steps = 1 second)" << "\n"
+    << "\n"
+    << "Network Play (test) Options:" << "\n"
+    << "  --netplay-host               Host a network session and show the network test screen" << "\n"
+    << "  --netplay-join ADDRESS       Join a network session at ADDRESS (IP or host name)" << "\n"
+    << "  --netplay-port PORT          UDP port to host on or join (default 3474)" << "\n"
+    << "  --netplay-name NAME          Your name in the session" << "\n"
+    << "  --netplay-selftest           Test the network code on this machine and exit" << "\n"
     << "\n"
     << _("Directory Options:") << "\n"
     << _("  --datadir DIR                Set the directory for the game's data files") << "\n"
@@ -330,6 +346,45 @@ CommandLineArguments::parse_args(int argc, char** argv)
       if (++i >= argc)
         throw std::runtime_error("--record-replay FILE needs an argument");
       record_replay = std::string(argv[i]);
+    }
+    else if (arg == "--netplay-selftest")
+    {
+      netplay_selftest = true;
+    }
+    else if (arg == "--netplay-host")
+    {
+      netplay_host = true;
+    }
+    else if (arg == "--netplay-join")
+    {
+      if (++i >= argc)
+        throw std::runtime_error("--netplay-join ADDRESS needs an argument");
+      netplay_join = std::string(argv[i]);
+    }
+    else if (arg == "--netplay-port")
+    {
+      if (++i >= argc)
+        throw std::runtime_error("--netplay-port PORT needs an argument");
+      const int port = std::stoi(argv[i]);
+      if (port < 1 || port > 65535)
+        throw std::runtime_error("--netplay-port must be between 1 and 65535");
+      netplay_port = port;
+    }
+    else if (arg == "--netplay-name")
+    {
+      if (++i >= argc)
+        throw std::runtime_error("--netplay-name NAME needs an argument");
+      netplay_name = std::string(argv[i]);
+    }
+    else if (arg == "--replay-bot")
+    {
+      replay_bot = true;
+    }
+    else if (arg == "--replay-max-steps")
+    {
+      if (++i >= argc)
+        throw std::runtime_error("--replay-max-steps N needs an argument");
+      replay_max_steps = std::stoi(argv[i]);
     }
     else if (arg == "--play-replay")
     {

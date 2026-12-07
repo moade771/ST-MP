@@ -1,0 +1,726 @@
+//  SuperTux - Netplay
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#include <config.h>
+
+#ifdef HAVE_ENET
+// enet.h pulls in <winsock2.h>/<windows.h> on Windows. Keep its macros
+// (min, max, and friends) out of the way of the rest of this file.
+#  ifdef _WIN32
+#    ifndef NOMINMAX
+#      define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#      define WIN32_LEAN_AND_MEAN
+#    endif
+#  endif
+#  include <enet/enet.h>
+#endif
+
+#include "netplay/net_session.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+#include "util/log.hpp"
+
+namespace netplay {
+
+#ifdef HAVE_ENET
+
+namespace {
+
+/** A joiner has this long to send a valid HELLO before being dropped. */
+constexpr auto HELLO_TIMEOUT = std::chrono::seconds(5);
+
+int s_enet_users = 0;
+
+bool
+acquire_enet()
+{
+  if (s_enet_users == 0 && enet_initialize() != 0)
+    return false;
+  ++s_enet_users;
+  return true;
+}
+
+void
+release_enet()
+{
+  if (s_enet_users > 0 && --s_enet_users == 0)
+    enet_deinitialize();
+}
+
+void
+send_packet(ENetPeer* peer, Channel channel, const std::vector<uint8_t>& data)
+{
+  if (!peer || data.empty())
+    return;
+  ENetPacket* packet = enet_packet_create(data.data(), data.size(), ENET_PACKET_FLAG_RELIABLE);
+  if (packet && enet_peer_send(peer, channel, packet) != 0)
+    enet_packet_destroy(packet); // Not queued: we still own it.
+}
+
+std::string
+default_name(uint8_t id)
+{
+  return "Player " + std::to_string(static_cast<int>(id) + 1);
+}
+
+} // namespace
+
+struct NetSession::Impl
+{
+  /** A connected machine, as the host tracks it. */
+  struct Remote
+  {
+    ENetPeer* peer = nullptr;
+    bool greeted = false;  ///< Sent a valid HELLO and was accepted
+    bool rejected = false; ///< Being disconnected after a REJECT
+    PeerInfo info;
+    std::chrono::steady_clock::time_point connected_at;
+  };
+
+  Role role = Role::NONE;
+  State state = State::IDLE;
+  std::string error;
+
+  ENetHost* host = nullptr;
+  ENetPeer* server = nullptr; ///< Client: our connection to the host
+  bool enet_acquired = false;
+
+  PeerInfo self;
+  std::vector<PeerInfo> peers; ///< Everyone, us included
+  std::vector<Remote> remotes; ///< Host only
+  std::vector<Event> events;
+
+  int max_machines = MAX_MACHINES;
+  std::optional<uint32_t> protocol_override;
+  std::optional<std::string> game_version_override;
+
+  uint32_t protocol_version() const { return protocol_override.value_or(PROTOCOL_VERSION); }
+  std::string game_version() const { return game_version_override.value_or(local_game_version()); }
+
+  void fail(const std::string& message)
+  {
+    error = message;
+    state = State::FAILED;
+    log_warning << "Netplay: " << message << std::endl;
+  }
+
+  Remote* find_remote(ENetPeer* peer)
+  {
+    for (auto& r : remotes)
+      if (r.peer == peer)
+        return &r;
+    return nullptr;
+  }
+
+  const PeerInfo* find_peer(uint8_t id) const
+  {
+    for (const auto& p : peers)
+      if (p.id == id)
+        return &p;
+    return nullptr;
+  }
+
+  void add_peer(const PeerInfo& info)
+  {
+    peers.erase(std::remove_if(peers.begin(), peers.end(),
+                               [&](const PeerInfo& p) { return p.id == info.id; }),
+                peers.end());
+    peers.push_back(info);
+    std::sort(peers.begin(), peers.end(),
+              [](const PeerInfo& a, const PeerInfo& b) { return a.id < b.id; });
+  }
+
+  void remove_peer(uint8_t id)
+  {
+    peers.erase(std::remove_if(peers.begin(), peers.end(),
+                               [&](const PeerInfo& p) { return p.id == id; }),
+                peers.end());
+  }
+
+  /** Host: send to every accepted client, optionally skipping one. */
+  void broadcast(Channel channel, const std::vector<uint8_t>& data, ENetPeer* except = nullptr)
+  {
+    for (auto& r : remotes)
+      if (r.greeted && r.peer != except)
+        send_packet(r.peer, channel, data);
+  }
+
+  void reject(Remote& remote, RejectReason reason, const std::string& detail)
+  {
+    log_warning << "Netplay: rejecting a joiner: " << reject_reason_to_string(reason)
+                << (detail.empty() ? "" : " (" + detail + ")") << std::endl;
+    RejectMessage msg;
+    msg.reason = reason;
+    msg.detail = detail;
+    send_packet(remote.peer, CHANNEL_CONTROL, encode(msg));
+    // disconnect_later sends the REJECT first, then disconnects.
+    enet_peer_disconnect_later(remote.peer, 0);
+    remote.rejected = true;
+  }
+
+  uint8_t free_peer_id() const
+  {
+    for (int id = 1; id < MAX_MACHINES; ++id)
+      if (!find_peer(static_cast<uint8_t>(id)))
+        return static_cast<uint8_t>(id);
+    return 0;
+  }
+
+  int greeted_count() const
+  {
+    return static_cast<int>(std::count_if(remotes.begin(), remotes.end(),
+                                          [](const Remote& r) { return r.greeted; }));
+  }
+
+  // ------------------------------------------------------------ host side
+
+  void host_on_hello(Remote& remote, const uint8_t* data, size_t size)
+  {
+    if (remote.greeted || remote.rejected)
+      return;
+
+    const auto hello = decode_hello(data, size);
+    if (!hello || hello->magic != PROTOCOL_MAGIC)
+    {
+      reject(remote, RejectReason::BAD_HELLO, "");
+      return;
+    }
+    if (hello->protocol_version != protocol_version())
+    {
+      reject(remote, RejectReason::PROTOCOL_MISMATCH,
+             "host uses protocol " + std::to_string(protocol_version()) +
+             ", you use " + std::to_string(hello->protocol_version));
+      return;
+    }
+    if (hello->game_version != game_version())
+    {
+      reject(remote, RejectReason::VERSION_MISMATCH,
+             "host runs " + game_version() + ", you run " + hello->game_version);
+      return;
+    }
+    if (1 + greeted_count() >= max_machines)
+    {
+      reject(remote, RejectReason::SESSION_FULL,
+             std::to_string(max_machines) + " machines maximum");
+      return;
+    }
+
+    remote.info.id = free_peer_id();
+    remote.info.name = sanitize_text(hello->name, MAX_NAME_LENGTH);
+    if (remote.info.name.find_first_not_of(' ') == std::string::npos)
+      remote.info.name = default_name(remote.info.id);
+    remote.info.local_players = static_cast<uint8_t>(std::clamp<int>(hello->local_players, 1, 8));
+    remote.greeted = true;
+    add_peer(remote.info);
+
+    WelcomeMessage welcome;
+    welcome.your_id = remote.info.id;
+    welcome.peers = peers;
+    send_packet(remote.peer, CHANNEL_CONTROL, encode(welcome));
+    broadcast(CHANNEL_CONTROL, encode_peer_joined(remote.info), remote.peer);
+
+    log_warning << "Netplay: '" << remote.info.name << "' joined as peer "
+                << static_cast<int>(remote.info.id) << std::endl;
+    events.push_back({ Event::Type::PEER_JOINED, remote.info.id, remote.info.name });
+  }
+
+  void host_on_receive(ENetPeer* peer, uint8_t channel, const uint8_t* data, size_t size)
+  {
+    Remote* remote = find_remote(peer);
+    if (!remote || remote->rejected)
+      return;
+
+    const auto type = peek_type(data, size);
+    if (!remote->greeted)
+    {
+      // Only a HELLO is acceptable before the handshake.
+      if (channel == CHANNEL_CONTROL && type == MessageType::HELLO)
+        host_on_hello(*remote, data, size);
+      else
+        reject(*remote, RejectReason::BAD_HELLO, "");
+      return;
+    }
+
+    if (type == MessageType::CHAT)
+    {
+      if (auto chat = decode_chat(data, size))
+      {
+        ChatMessage relay;
+        relay.from = remote->info.id; // Never trust the sender's claim.
+        relay.text = sanitize_text(chat->text, MAX_CHAT_LENGTH);
+        if (relay.text.empty())
+          return;
+        broadcast(CHANNEL_CHAT, encode(relay));
+        events.push_back({ Event::Type::CHAT, relay.from, relay.text });
+      }
+    }
+    // Other client->host messages arrive in later phases.
+  }
+
+  void host_on_disconnect(ENetPeer* peer)
+  {
+    const auto it = std::find_if(remotes.begin(), remotes.end(),
+                                 [&](const Remote& r) { return r.peer == peer; });
+    if (it == remotes.end())
+      return;
+
+    if (it->greeted)
+    {
+      const PeerInfo info = it->info;
+      remove_peer(info.id);
+      remotes.erase(it);
+      broadcast(CHANNEL_CONTROL, encode_peer_left(info.id));
+      log_warning << "Netplay: '" << info.name << "' left" << std::endl;
+      events.push_back({ Event::Type::PEER_LEFT, info.id, info.name });
+    }
+    else
+    {
+      remotes.erase(it);
+    }
+  }
+
+  void host_drop_silent_joiners()
+  {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& r : remotes)
+      if (!r.greeted && !r.rejected && now - r.connected_at > HELLO_TIMEOUT)
+        reject(r, RejectReason::BAD_HELLO, "no handshake");
+  }
+
+  // ------------------------------------------------------------ client side
+
+  void client_on_receive(const uint8_t* data, size_t size)
+  {
+    const auto type = peek_type(data, size);
+    if (!type)
+      return;
+
+    switch (*type)
+    {
+      case MessageType::WELCOME:
+        if (state != State::CONNECTING)
+          return;
+        if (auto welcome = decode_welcome(data, size))
+        {
+          self.id = welcome->your_id;
+          peers = welcome->peers;
+          std::sort(peers.begin(), peers.end(),
+                    [](const PeerInfo& a, const PeerInfo& b) { return a.id < b.id; });
+          if (const PeerInfo* me = find_peer(self.id))
+            self = *me; // The host may have renamed us.
+          state = State::CONNECTED;
+          log_warning << "Netplay: joined as peer " << static_cast<int>(self.id)
+                      << " (" << peers.size() << " machine(s) present)" << std::endl;
+          events.push_back({ Event::Type::CONNECTED, self.id, self.name });
+        }
+        break;
+
+      case MessageType::REJECT:
+        if (auto rej = decode_reject(data, size))
+        {
+          std::string why = reject_reason_to_string(rej->reason);
+          if (!rej->detail.empty())
+            why += " (" + rej->detail + ")";
+          fail("Host refused: " + why);
+          events.push_back({ Event::Type::REJECTED, HOST_PEER_ID, why });
+        }
+        break;
+
+      case MessageType::PEER_JOINED:
+        if (auto peer = decode_peer_joined(data, size))
+        {
+          add_peer(*peer);
+          events.push_back({ Event::Type::PEER_JOINED, peer->id, peer->name });
+        }
+        break;
+
+      case MessageType::PEER_LEFT:
+        if (auto id = decode_peer_left(data, size))
+        {
+          const PeerInfo* p = find_peer(*id);
+          const std::string name = p ? p->name : default_name(*id);
+          remove_peer(*id);
+          events.push_back({ Event::Type::PEER_LEFT, *id, name });
+        }
+        break;
+
+      case MessageType::CHAT:
+        if (auto chat = decode_chat(data, size))
+          events.push_back({ Event::Type::CHAT, chat->from, chat->text });
+        break;
+
+      case MessageType::HELLO:
+        break; // Only hosts receive these.
+    }
+  }
+
+  void client_on_disconnect()
+  {
+    server = nullptr;
+    if (state == State::FAILED)
+      return; // Already explained (e.g. rejected).
+
+    if (state == State::CONNECTING)
+    {
+      fail("Could not reach the host");
+      events.push_back({ Event::Type::DISCONNECTED, HOST_PEER_ID, error });
+    }
+    else if (state == State::CONNECTED)
+    {
+      state = State::CLOSED;
+      error = "The host closed the session";
+      log_warning << "Netplay: " << error << std::endl;
+      events.push_back({ Event::Type::DISCONNECTED, HOST_PEER_ID, error });
+    }
+  }
+
+  // ------------------------------------------------------------ shared
+
+  void handle(ENetEvent& event)
+  {
+    switch (event.type)
+    {
+      case ENET_EVENT_TYPE_CONNECT:
+        if (role == Role::HOST)
+        {
+          Remote r;
+          r.peer = event.peer;
+          r.connected_at = std::chrono::steady_clock::now();
+          remotes.push_back(r);
+        }
+        else if (role == Role::CLIENT && event.peer == server)
+        {
+          HelloMessage hello;
+          hello.protocol_version = protocol_version();
+          hello.game_version = game_version();
+          hello.name = self.name;
+          hello.local_players = self.local_players;
+          send_packet(server, CHANNEL_CONTROL, encode(hello));
+        }
+        break;
+
+      case ENET_EVENT_TYPE_RECEIVE:
+        if (role == Role::HOST)
+          host_on_receive(event.peer, event.channelID, event.packet->data, event.packet->dataLength);
+        else if (event.peer == server)
+          client_on_receive(event.packet->data, event.packet->dataLength);
+        enet_packet_destroy(event.packet);
+        break;
+
+      case ENET_EVENT_TYPE_DISCONNECT:
+        if (role == Role::HOST)
+          host_on_disconnect(event.peer);
+        else if (event.peer == server)
+          client_on_disconnect();
+        break;
+
+      case ENET_EVENT_TYPE_NONE:
+        break;
+    }
+  }
+
+  void destroy_host()
+  {
+    if (host)
+    {
+      enet_host_destroy(host);
+      host = nullptr;
+    }
+    server = nullptr;
+    remotes.clear();
+    if (enet_acquired)
+    {
+      release_enet();
+      enet_acquired = false;
+    }
+  }
+
+  bool begin(Role new_role, const std::string& name, int local_players)
+  {
+    destroy_host();
+    role = new_role;
+    error.clear();
+    events.clear();
+    peers.clear();
+    self = PeerInfo();
+    self.name = sanitize_text(name, MAX_NAME_LENGTH);
+    self.local_players = static_cast<uint8_t>(std::clamp(local_players, 1, 8));
+
+    if (!acquire_enet())
+    {
+      fail("Could not start networking");
+      return false;
+    }
+    enet_acquired = true;
+    return true;
+  }
+};
+
+bool
+NetSession::is_available()
+{
+  return true;
+}
+
+NetSession::NetSession() :
+  m_impl(std::make_unique<Impl>())
+{
+}
+
+NetSession::~NetSession()
+{
+  close();
+}
+
+bool
+NetSession::host(uint16_t port, const std::string& name, int local_players)
+{
+  Impl& d = *m_impl;
+  if (!d.begin(Role::HOST, name, local_players))
+    return false;
+
+  ENetAddress address;
+  address.host = ENET_HOST_ANY;
+  address.port = port;
+  d.host = enet_host_create(&address, static_cast<size_t>(MAX_MACHINES - 1), CHANNEL_COUNT, 0, 0);
+  if (!d.host)
+  {
+    d.fail("Could not open UDP port " + std::to_string(port) + " (is it already in use?)");
+    d.destroy_host();
+    return false;
+  }
+
+  d.self.id = HOST_PEER_ID;
+  if (d.self.name.find_first_not_of(' ') == std::string::npos)
+    d.self.name = default_name(HOST_PEER_ID);
+  d.peers = { d.self };
+  d.state = State::CONNECTED;
+  log_warning << "Netplay: hosting on UDP port " << port << std::endl;
+  return true;
+}
+
+bool
+NetSession::join(const std::string& address_text, uint16_t port, const std::string& name, int local_players)
+{
+  Impl& d = *m_impl;
+  if (!d.begin(Role::CLIENT, name, local_players))
+    return false;
+
+  ENetAddress address;
+  if (enet_address_set_host(&address, address_text.c_str()) != 0)
+  {
+    d.fail("Unknown host '" + address_text + "'");
+    d.destroy_host();
+    return false;
+  }
+  address.port = port;
+
+  d.host = enet_host_create(nullptr, 1, CHANNEL_COUNT, 0, 0);
+  if (!d.host)
+  {
+    d.fail("Could not create a network socket");
+    d.destroy_host();
+    return false;
+  }
+
+  d.server = enet_host_connect(d.host, &address, CHANNEL_COUNT, 0);
+  if (!d.server)
+  {
+    d.fail("Could not start connecting to '" + address_text + "'");
+    d.destroy_host();
+    return false;
+  }
+
+  // Give up on an unreachable host after a few seconds (ENet's default can
+  // be 30), and on a vanished peer mid-game after the same.
+  enet_peer_timeout(d.server, 0, 3000, 8000);
+
+  d.state = State::CONNECTING;
+  log_warning << "Netplay: joining " << address_text << ":" << port << std::endl;
+  return true;
+}
+
+void
+NetSession::poll(int timeout_ms)
+{
+  Impl& d = *m_impl;
+  if (!d.host)
+    return;
+
+  ENetEvent event;
+  int wait = std::max(0, timeout_ms);
+  while (d.host && enet_host_service(d.host, &event, static_cast<enet_uint32>(wait)) > 0)
+  {
+    d.handle(event);
+    wait = 0; // Only the first call may wait.
+  }
+
+  if (d.role == Role::HOST)
+    d.host_drop_silent_joiners();
+
+  if (d.host)
+    enet_host_flush(d.host);
+}
+
+std::vector<NetSession::Event>
+NetSession::take_events()
+{
+  std::vector<Event> out;
+  out.swap(m_impl->events);
+  return out;
+}
+
+void
+NetSession::send_chat(const std::string& text)
+{
+  Impl& d = *m_impl;
+  if (d.state != State::CONNECTED)
+    return;
+
+  ChatMessage msg;
+  msg.from = d.self.id;
+  msg.text = sanitize_text(text, MAX_CHAT_LENGTH);
+  if (msg.text.empty())
+    return;
+
+  if (d.role == Role::HOST)
+  {
+    d.broadcast(CHANNEL_CHAT, encode(msg));
+    d.events.push_back({ Event::Type::CHAT, msg.from, msg.text });
+  }
+  else
+  {
+    // The host echoes it back to everyone, us included, so all machines
+    // show chat in the same order.
+    send_packet(d.server, CHANNEL_CHAT, encode(msg));
+  }
+}
+
+void
+NetSession::close()
+{
+  Impl& d = *m_impl;
+  if (!d.host)
+    return;
+
+  if (d.role == Role::HOST)
+  {
+    for (auto& r : d.remotes)
+      enet_peer_disconnect(r.peer, 0);
+  }
+  else if (d.server)
+  {
+    enet_peer_disconnect(d.server, 0);
+  }
+  enet_host_flush(d.host);
+  d.destroy_host();
+
+  if (d.state == State::CONNECTED || d.state == State::CONNECTING)
+    d.state = State::CLOSED;
+  d.peers.clear();
+}
+
+NetSession::Role NetSession::get_role() const { return m_impl->role; }
+NetSession::State NetSession::get_state() const { return m_impl->state; }
+const std::string& NetSession::get_error() const { return m_impl->error; }
+uint8_t NetSession::get_local_id() const { return m_impl->self.id; }
+
+std::vector<NetSession::Peer>
+NetSession::get_peers() const
+{
+  const Impl& d = *m_impl;
+  std::vector<Peer> out;
+  for (const auto& info : d.peers)
+  {
+    Peer p;
+    p.info = info;
+    p.is_self = (info.id == d.self.id);
+    if (d.role == Role::HOST)
+    {
+      for (const auto& r : d.remotes)
+        if (r.greeted && r.info.id == info.id)
+          p.ping_ms = r.peer->roundTripTime;
+    }
+    else if (info.id == HOST_PEER_ID && d.server)
+    {
+      p.ping_ms = d.server->roundTripTime;
+    }
+    out.push_back(p);
+  }
+  return out;
+}
+
+int
+NetSession::get_total_players() const
+{
+  int total = 0;
+  for (const auto& p : m_impl->peers)
+    total += p.local_players;
+  return total;
+}
+
+uint16_t
+NetSession::get_port() const
+{
+  const Impl& d = *m_impl;
+  return (d.role == Role::HOST && d.host) ? d.host->address.port : 0;
+}
+
+void
+NetSession::set_max_machines(int count)
+{
+  m_impl->max_machines = std::clamp(count, 2, MAX_MACHINES);
+}
+
+void
+NetSession::override_versions(std::optional<uint32_t> protocol, std::optional<std::string> game)
+{
+  m_impl->protocol_override = protocol;
+  m_impl->game_version_override = game;
+}
+
+#else // !HAVE_ENET: this build has no network multiplayer.
+
+struct NetSession::Impl
+{
+  std::string error = "This build of SuperTux has no network multiplayer (built without ENet)";
+};
+
+bool NetSession::is_available() { return false; }
+NetSession::NetSession() : m_impl(std::make_unique<Impl>()) {}
+NetSession::~NetSession() {}
+bool NetSession::host(uint16_t, const std::string&, int) { return false; }
+bool NetSession::join(const std::string&, uint16_t, const std::string&, int) { return false; }
+void NetSession::poll(int) {}
+std::vector<NetSession::Event> NetSession::take_events() { return {}; }
+void NetSession::send_chat(const std::string&) {}
+void NetSession::close() {}
+NetSession::Role NetSession::get_role() const { return Role::NONE; }
+NetSession::State NetSession::get_state() const { return State::FAILED; }
+const std::string& NetSession::get_error() const { return m_impl->error; }
+uint8_t NetSession::get_local_id() const { return 0; }
+std::vector<NetSession::Peer> NetSession::get_peers() const { return {}; }
+int NetSession::get_total_players() const { return 0; }
+uint16_t NetSession::get_port() const { return 0; }
+void NetSession::set_max_machines(int) {}
+void NetSession::override_versions(std::optional<uint32_t>, std::optional<std::string>) {}
+
+#endif
+
+} // namespace netplay

@@ -24,6 +24,7 @@
       "description": "Add dependencies that aren't needed for WebAssembly",
       "dependencies": [
         "curl",
+        "enet",
         "openal-soft",
         "libraqm"
       ],
