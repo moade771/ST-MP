@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,10 @@ namespace netplay {
  * Usage:
  *   supertux2 --record-replay run.str  path/to/level.stl
  *   supertux2 --play-replay   run.str  path/to/level.stl
+ *
+ * For automatic testing, --replay-bot makes a recording play itself with
+ * pseudo-random (but repeatable) buttons, and --replay-max-steps N stops
+ * the recording after N steps.
  */
 class ReplaySystem final
 {
@@ -49,6 +54,12 @@ public:
 
   /** Called from command line parsing. */
   void configure(Mode mode, const std::string& path);
+
+  /** Recording only: generate the buttons instead of reading the controllers. */
+  void set_bot(bool enabled) { m_bot = enabled; }
+
+  /** Recording only: stop and quit after this many steps (0 = no limit). */
+  void set_max_steps(uint64_t steps) { m_max_steps = steps; }
 
   inline Mode get_mode() const { return m_mode; }
   inline bool is_active() const { return m_mode != Mode::OFF; }
@@ -79,7 +90,7 @@ private:
   };
 
   void write_step(const StepRecord& record);
-  bool read_all_steps();
+  uint32_t bot_controls(int player);
   void report_desync(uint64_t expected, uint64_t actual);
 
 private:
@@ -94,6 +105,11 @@ private:
   // Recording
   std::ofstream m_out;
   StepRecord m_pending;
+  bool m_bot;
+  uint64_t m_max_steps;
+  std::mt19937 m_bot_rng;
+  std::vector<uint32_t> m_bot_held;
+  std::vector<int> m_bot_timer;
 
   // Playback
   std::vector<StepRecord> m_steps;

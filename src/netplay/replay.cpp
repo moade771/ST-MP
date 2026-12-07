@@ -24,6 +24,7 @@
 #include "netplay/state_hash.hpp"
 #include "netplay/sync_mode.hpp"
 #include "supertux/game_session.hpp"
+#include "supertux/screen_fade.hpp"
 #include "supertux/screen_manager.hpp"
 #include "util/log.hpp"
 
@@ -149,6 +150,11 @@ ReplaySystem::ReplaySystem() :
   m_step(0),
   m_out(),
   m_pending(),
+  m_bot(false),
+  m_max_steps(0),
+  m_bot_rng(12345u),
+  m_bot_held(),
+  m_bot_timer(),
   m_steps(),
   m_desynced(false),
   m_first_desync_step(0),
@@ -200,6 +206,9 @@ ReplaySystem::begin(const std::string& level_path, int& seed, int& num_players)
     write_u32(m_out, static_cast<uint32_t>(SYNC_LOGICAL_SIZE.height));
 
     m_num_players = num_players;
+    m_bot_rng.seed(12345u);
+    m_bot_held.assign(m_num_players, 0);
+    m_bot_timer.assign(m_num_players, 0);
     log_warning << "Replay: recording to '" << m_path << "' (seed " << seed
                 << ", " << num_players << " player(s))" << std::endl;
   }
@@ -294,6 +303,14 @@ ReplaySystem::before_step()
 
   if (m_mode == Mode::RECORD)
   {
+    if (m_max_steps > 0 && m_step >= m_max_steps)
+    {
+      finish();
+      if (ScreenManager::current())
+        ScreenManager::current()->quit();
+      return;
+    }
+
     m_pending.controls.assign(m_num_players, 0);
     for (int player = 0; player < m_num_players; ++player)
     {
@@ -301,6 +318,16 @@ ReplaySystem::before_step()
         continue; // Player left: record no buttons held.
 
       Controller& controller = input->get_controller(player);
+
+      if (m_bot)
+      {
+        const uint32_t mask = bot_controls(player);
+        for (int c = 0; c < static_cast<int>(Control::CONTROLCOUNT); ++c)
+          controller.set_control(static_cast<Control>(c), (mask & (1u << c)) != 0);
+        m_pending.controls[player] = mask;
+        continue;
+      }
+
       uint32_t mask = 0;
       for (int c = 0; c < static_cast<int>(Control::CONTROLCOUNT); ++c)
       {
@@ -365,6 +392,51 @@ ReplaySystem::after_step()
   }
 
   ++m_step;
+}
+
+uint32_t
+ReplaySystem::bot_controls(int player)
+{
+  // A simple repeatable "player": mostly runs right, sometimes turns back
+  // or stops, jumps often, and uses its power-up now and then. It uses its
+  // own generator, never gameRandom, so it does not touch the game's state.
+  auto bit = [](Control c) { return 1u << static_cast<int>(c); };
+  auto roll = [this](uint32_t n) { return static_cast<uint32_t>(m_bot_rng() % n); };
+
+  uint32_t& held = m_bot_held[player];
+  int& timer = m_bot_timer[player];
+
+  if (--timer <= 0)
+  {
+    held &= ~(bit(Control::LEFT) | bit(Control::RIGHT) | bit(Control::DOWN));
+    const uint32_t move = roll(100);
+    if (move < 70)
+      held |= bit(Control::RIGHT);
+    else if (move < 85)
+      held |= bit(Control::LEFT);
+    else if (move < 90)
+      held |= bit(Control::DOWN);
+    timer = 20 + static_cast<int>(roll(60));
+  }
+
+  // Jump: press and hold for a while, then release, so jumps vary in height.
+  if (held & bit(Control::JUMP))
+  {
+    if (roll(100) < 8)
+      held &= ~bit(Control::JUMP);
+  }
+  else if (roll(100) < 6)
+  {
+    held |= bit(Control::JUMP);
+  }
+
+  // Action (fire, grab): short taps.
+  if (held & bit(Control::ACTION))
+    held &= ~bit(Control::ACTION);
+  else if (roll(100) < 3)
+    held |= bit(Control::ACTION);
+
+  return held;
 }
 
 void
