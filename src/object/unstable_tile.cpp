@@ -229,7 +229,8 @@ UnstableTile::update(float dt_sec)
         else if (!m_fall_timer.started())
           m_fall_timer.start(FALL_TIME);
         else if (m_fall_timer.get_timegone() > CRACK_TIME) // Should perform shake animation.
-          m_col.set_pos(m_original_pos + Vector(static_cast<float>(graphicsRandom.rand(-3, 3)), 0.f));
+          // The shake moves the solid hitbox, so it must use the synced gameplay RNG.
+          m_col.set_pos(m_original_pos + Vector(static_cast<float>(gameRandom.rand(-3, 3)), 0.f));
       }
       else
       {

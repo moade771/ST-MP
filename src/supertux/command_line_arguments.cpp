@@ -51,6 +51,8 @@ CommandLineArguments::CommandLineArguments() :
   repository_url(),
   editor(),
   resave(),
+  record_replay(),
+  play_replay(),
   log_tinygettext(false)
 {
 }
@@ -124,6 +126,8 @@ CommandLineArguments::print_help(const char* arg0) const
     << _("  --spawn-pos X,Y              Where in the level to spawn Tux. Only used if level is specified.") << "\n"
     << _("  --sector SECTOR              Spawn Tux in SECTOR\n") << "\n"
     << _("  --spawnpoint SPAWNPOINT      Spawn Tux at SPAWNPOINT\n") << "\n"
+    << "  --record-replay FILE         Record inputs and state checksums while playing the given level" << "\n"
+    << "  --play-replay FILE           Replay FILE on the given level and check it plays out identically" << "\n"
     << "\n"
     << _("Directory Options:") << "\n"
     << _("  --datadir DIR                Set the directory for the game's data files") << "\n"
@@ -320,6 +324,18 @@ CommandLineArguments::parse_args(int argc, char** argv)
     else if (arg == "--disable-music")
     {
       music_enabled = false;
+    }
+    else if (arg == "--record-replay")
+    {
+      if (++i >= argc)
+        throw std::runtime_error("--record-replay FILE needs an argument");
+      record_replay = std::string(argv[i]);
+    }
+    else if (arg == "--play-replay")
+    {
+      if (++i >= argc)
+        throw std::runtime_error("--play-replay FILE needs an argument");
+      play_replay = std::string(argv[i]);
     }
     else if (arg == "--spawn-pos")
     {

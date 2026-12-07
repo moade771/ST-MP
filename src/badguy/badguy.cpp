@@ -878,7 +878,8 @@ BadGuy::run_dead_script()
 
     for (int i = 0; i < num_coins; ++i)
     {
-      auto velocity = Vector(graphicsRandom.randf(-96.0f, 96.0f), 0.0f);
+      // Dropped coins are collectible, so their path must use the synced gameplay RNG.
+      auto velocity = Vector(gameRandom.randf(-96.0f, 96.0f), 0.0f);
       sector.add<HeavyCoin>(Vector(coin_x, coin_y), velocity);
     }
   }

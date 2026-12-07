@@ -24,6 +24,8 @@
 #include "gui/dialog.hpp"
 #include "gui/menu_manager.hpp"
 #include "gui/mousecursor.hpp"
+#include "netplay/replay.hpp"
+#include "netplay/sync_mode.hpp"
 #include "object/player.hpp"
 #include "sdk/integration.hpp"
 #include "squirrel/squirrel_virtual_machine.hpp"
@@ -446,7 +448,7 @@ ScreenManager::process_events()
 
       case SDL_EVENT_WINDOW_HIDDEN:
       case SDL_EVENT_WINDOW_FOCUS_LOST:
-        if (g_config->pause_on_focusloss)
+        if (netplay::sim_pause_on_focusloss())
         {
           if (session != nullptr && session->is_active() && !Level::current()->m_suppress_pause_menu)
           {
@@ -645,7 +647,8 @@ void ScreenManager::loop_iter()
   Integration::update_status_all(m_screen_stack.back()->get_status());
   Integration::update_all();
 
-  float speed_multiplier = g_debug.get_game_speed_multiplier();
+  // The debug speed multiplier changes dtime, which would desync netplay.
+  float speed_multiplier = netplay::is_sync_mode() ? 1.f : g_debug.get_game_speed_multiplier();
   int steps = static_cast<int>(std::floor(elapsed_time / seconds_per_step));
 
   // Do not calculate more than a few steps at once
@@ -679,7 +682,9 @@ void ScreenManager::loop_iter()
     float dtime = seconds_per_step * m_speed * speed_multiplier;
     g_game_time += dtime;
     process_events();
+    netplay::ReplaySystem::get().before_step();
     update_gamelogic(dtime);
+    netplay::ReplaySystem::get().after_step();
     elapsed_time -= seconds_per_step;
   }
 

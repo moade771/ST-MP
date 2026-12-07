@@ -23,6 +23,7 @@
 #include "math/rect.hpp"
 #include "math/size.hpp"
 #include "math/vector.hpp"
+#include "netplay/sync_mode.hpp"
 #include "supertux/gameconfig.hpp"
 #include "supertux/globals.hpp"
 #include "supertux/screen_manager.hpp"
@@ -180,6 +181,32 @@ Viewport::from_size(const Size& target_size, const Size& desktop_size)
                                                       target_size);
   }
 
+  if (netplay::is_sync_mode())
+  {
+    // In sync mode every machine must simulate the same logical screen,
+    // because the camera (and through it enemy activation and bullet
+    // range) depends on it. Scale the fixed size to fit the window and
+    // letterbox the rest, ignoring magnification and full-viewport mode.
+    const Size& fixed = netplay::SYNC_LOGICAL_SIZE;
+    const Size window_size = apply_pixel_aspect_ratio_pre(target_size, pixel_aspect_ratio);
+    float fit_scale = std::min(static_cast<float>(window_size.width) / static_cast<float>(fixed.width),
+                                     static_cast<float>(window_size.height) / static_cast<float>(fixed.height));
+    if (fit_scale <= 0.0f) // Minimised window.
+      fit_scale = 1.0f;
+    const int viewport_width = std::min(window_size.width, static_cast<int>(fit_scale * static_cast<float>(fixed.width)));
+    const int viewport_height = std::min(window_size.height, static_cast<int>(fit_scale * static_cast<float>(fixed.height)));
+
+    Rect sync_viewport;
+    sync_viewport.left = std::max(0, (window_size.width - viewport_width) / 2);
+    sync_viewport.top = std::max(0, (window_size.height - viewport_height) / 2);
+    sync_viewport.right = sync_viewport.left + viewport_width;
+    sync_viewport.bottom = sync_viewport.top + viewport_height;
+
+    Vector sync_scale(0.0f, 0.0f);
+    apply_pixel_aspect_ratio_post(target_size, window_size, fit_scale, sync_viewport, sync_scale);
+    return Viewport(sync_viewport, sync_scale);
+  }
+
   // calculate the viewport
   Rect viewport;
   Vector scale(0.0f, 0.0f);
@@ -207,12 +234,18 @@ Viewport::Viewport(const Rect& rect, const Vector& scale) :
 int
 Viewport::get_screen_width() const
 {
+  // Exact value in sync mode: integer rounding of rect/scale could differ
+  // by a pixel between window sizes, which is enough to desync.
+  if (netplay::is_sync_mode())
+    return netplay::SYNC_LOGICAL_SIZE.width;
   return static_cast<int>(static_cast<float>(m_rect.get_width()) / m_scale.x);
 }
 
 int
 Viewport::get_screen_height() const
 {
+  if (netplay::is_sync_mode())
+    return netplay::SYNC_LOGICAL_SIZE.height;
   return static_cast<int>(static_cast<float>(m_rect.get_height()) / m_scale.y);
 }
 

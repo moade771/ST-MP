@@ -121,6 +121,7 @@ public:
   inline const SpawnPoint* get_active_checkpoint_spawnpoint() const { return m_activated_checkpoint; }
 
   inline Sector& get_current_sector() const { return *m_currentsector; }
+  inline bool has_current_sector() const { return m_currentsector != nullptr; }
   inline Level& get_current_level() const { return *m_level; }
 
   void start_sequence(Player* caller, Sequence seq, const SequenceData* data = nullptr);

@@ -78,6 +78,11 @@ public:
 
   std::optional<bool> editor;
   std::optional<bool> resave;
+
+  /** Record inputs and checksums to this file (netplay determinism test). */
+  std::optional<std::string> record_replay;
+  /** Play back and verify this replay file. */
+  std::optional<std::string> play_replay;
   bool log_tinygettext;
 
   // std::optional<std::string> locale;

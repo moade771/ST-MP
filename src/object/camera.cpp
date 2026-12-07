@@ -24,6 +24,7 @@
 
 #include "math/random.hpp"
 #include "math/util.hpp"
+#include "netplay/sync_mode.hpp"
 #include "object/player.hpp"
 #include "supertux/constants.hpp"
 #include "supertux/gameconfig.hpp"
@@ -275,7 +276,7 @@ Camera::reset(const Vector& tuxpos)
 void
 Camera::shake(float duration, float x, float y)
 {
-  if (g_config->screen_shake_mode == Config::ScreenShakeMode::OFF)
+  if (netplay::sim_screen_shake_mode() == Config::ScreenShakeMode::OFF)
     return;
 
   m_shaketimer.start(duration*100.f);
@@ -287,7 +288,7 @@ Camera::shake(float duration, float x, float y)
 void
 Camera::start_earthquake(float strength, float delay)
 {
-  if (g_config->screen_shake_mode != Config::ScreenShakeMode::FULL) {
+  if (netplay::sim_screen_shake_mode() != Config::ScreenShakeMode::FULL) {
     return;
   }
   if (strength <= 0.f)
@@ -467,7 +468,7 @@ Camera::update_shake()
 void
 Camera::update_earthquake()
 {
-  if (m_earthquake && g_config->screen_shake_mode != Config::ScreenShakeMode::FULL)
+  if (m_earthquake && netplay::sim_screen_shake_mode() != Config::ScreenShakeMode::FULL)
     stop_earthquake();
 
   if (!m_earthquake)
@@ -477,7 +478,8 @@ Camera::update_earthquake()
   {
     if (m_earthquake_last_offset == 0.f)
     {
-      m_earthquake_last_offset = m_earthquake_strength * graphicsRandom.randf(-2, 2);
+      // Earthquakes move the camera, which gameplay reads, so use the synced RNG.
+      m_earthquake_last_offset = m_earthquake_strength * gameRandom.randf(-2, 2);
       m_translation.y += m_earthquake_last_offset;
       m_cached_translation.y += m_earthquake_last_offset;
     }
@@ -488,11 +490,11 @@ Camera::update_earthquake()
       m_earthquake_last_offset = 0.f;
     }
 
-    m_earthquake_delay_timer.start(m_earthquake_delay + static_cast<float>(graphicsRandom.rand(0, 1)));
+    m_earthquake_delay_timer.start(m_earthquake_delay + static_cast<float>(gameRandom.rand(0, 1)));
   }
   else if (!m_earthquake_delay_timer.started())
   {
-    m_earthquake_delay_timer.start(m_earthquake_delay + static_cast<float>(graphicsRandom.rand(0, 1)));
+    m_earthquake_delay_timer.start(m_earthquake_delay + static_cast<float>(gameRandom.rand(0, 1)));
   }
 }
 
@@ -534,7 +536,7 @@ Camera::update_scroll_normal(float dt_sec)
       peek_to_y = top_edge - translation_compensation_y;
 
     if (m_translation.y + m_screen_size.height < get_parent()->get_height())
-      m_peek_pos.y += (peek_to_y - m_peek_pos.y) * g_config->camera_peek_multiplier;
+      m_peek_pos.y += (peek_to_y - m_peek_pos.y) * netplay::sim_camera_peek_multiplier();
 
     m_translation.y -= m_peek_pos.y;
     m_translation.y = math::clamp(m_translation.y,
@@ -579,7 +581,7 @@ Camera::update_scroll_normal(float dt_sec)
     else if (player.peeking_direction_x() == Direction::RIGHT)
       peek_to_x = left_edge - translation_compensation_x;
 
-    m_peek_pos.x += (peek_to_x - m_peek_pos.x) * g_config->camera_peek_multiplier;
+    m_peek_pos.x += (peek_to_x - m_peek_pos.x) * netplay::sim_camera_peek_multiplier();
 
     m_translation.x -= m_peek_pos.x;
     m_translation.x = math::clamp(m_translation.x,

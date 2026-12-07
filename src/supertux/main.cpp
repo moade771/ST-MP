@@ -18,6 +18,7 @@
 
 #include <config.h>
 #include <version.h>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 
@@ -50,6 +51,8 @@ extern "C" {
 #include "gui/menu_manager.hpp"
 #include "gui/notification.hpp"
 #include "math/random.hpp"
+#include "netplay/replay.hpp"
+#include "netplay/sync_mode.hpp"
 #include "object/player.hpp"
 #include "object/spawnpoint.hpp"
 #include "physfs/physfs_file_system.hpp"
@@ -573,6 +576,22 @@ Main::resave(const std::string& input_filename, const std::string& output_filena
 void
 Main::launch_game(const CommandLineArguments& args)
 {
+  // Replays need sync mode, and sync mode must be on before the video
+  // system computes the viewport, because it fixes the logical screen size.
+  if (args.record_replay || args.play_replay)
+  {
+    if (args.record_replay && args.play_replay)
+      throw std::runtime_error("Use either --record-replay or --play-replay, not both");
+    if (args.filenames.empty())
+      throw std::runtime_error("--record-replay and --play-replay need a level file to play");
+
+    if (args.record_replay)
+      netplay::ReplaySystem::get().configure(netplay::ReplaySystem::Mode::RECORD, *args.record_replay);
+    else
+      netplay::ReplaySystem::get().configure(netplay::ReplaySystem::Mode::PLAYBACK, *args.play_replay);
+    netplay::set_sync_mode(true);
+  }
+
   s_timelog.log("addons");
   m_addon_manager.reset(new AddonManager("addons", g_config->addons));
 
@@ -690,9 +709,30 @@ Main::launch_game(const CommandLineArguments& args)
       }
       else
       { // launch game
+        int seed = g_config->random_seed;
+
+        auto& replay = netplay::ReplaySystem::get();
+        if (replay.is_active())
+        {
+          // A replay must know its seed, so pick one now instead of letting
+          // Random::seed() use the clock.
+          if (seed <= 0)
+            seed = static_cast<int>(std::time(nullptr) & 0x7FFFFFFF);
+
+          int players = m_input_manager->get_num_users();
+          if (replay.begin(start_level, seed, players))
+          {
+            // Same players as the recording, starting from a clean player
+            // state rather than whatever is in this machine's save profile.
+            while (m_input_manager->get_num_users() < players)
+              m_input_manager->push_user();
+            m_savegame->get_player_status().reset(players);
+          }
+        }
+
         std::unique_ptr<GameSession> session = std::make_unique<GameSession>(start_level, *m_savegame);
 
-        gameRandom.seed(g_config->random_seed);
+        gameRandom.seed(seed);
         graphicsRandom.seed(0);
 
         if (args.sector || args.spawnpoint)
@@ -733,6 +773,8 @@ Main::launch_game(const CommandLineArguments& args)
   }
 
   m_screen_manager->run();
+
+  netplay::ReplaySystem::get().finish();
 }
 
 int

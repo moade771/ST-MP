@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <random>
 
 class Random
@@ -40,6 +41,10 @@ public:
 
   /** Generate random floats between [u, v) */
   float randf(float u, float v);
+
+  /** A value that changes whenever the generator advances, without
+      advancing it. Used by replay/netplay checksums. */
+  uint32_t fingerprint() const;
 
 private:
   std::mt19937 m_generator;
