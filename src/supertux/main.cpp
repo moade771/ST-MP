@@ -53,7 +53,8 @@ extern "C" {
 #include "math/random.hpp"
 #include "netplay/net_selftest.hpp"
 #include "netplay/net_session.hpp"
-#include "netplay/net_status_screen.hpp"
+#include "netplay/net_game.hpp"
+#include "netplay/net_lobby_screen.hpp"
 #include "netplay/replay.hpp"
 #include "netplay/sync_mode.hpp"
 #include "object/player.hpp"
@@ -786,16 +787,24 @@ Main::launch_game(const CommandLineArguments& args)
     }
     else if (args.netplay_host || args.netplay_join)
     {
-      // Network test screen (Phase 1). The lobby replaces this in Phase 3.
-      auto session = std::make_unique<netplay::NetSession>();
+      // Straight into a LAN lobby (also how the automated LAN test runs).
+      auto& net_game = netplay::NetGame::get();
+      netplay::NetGame::Automation automation;
+      automation.level = args.netplay_level.value_or("");
+      automation.start_when_machines = args.netplay_start_when.value_or(0);
+      automation.auto_ready = args.netplay_auto_ready;
+      automation.bot = args.netplay_bot;
+      automation.max_frames = static_cast<uint32_t>(args.netplay_frames.value_or(0));
+      automation.result_file = args.netplay_result.value_or("");
+      net_game.set_automation(automation);
+
       const uint16_t port = static_cast<uint16_t>(args.netplay_port.value_or(netplay::DEFAULT_PORT));
       const std::string name = args.netplay_name.value_or(args.netplay_host ? "Host" : "Player");
-      const int local_players = m_input_manager->get_num_users();
       if (args.netplay_host)
-        session->host(port, name, local_players);
+        net_game.host(port, name);
       else
-        session->join(*args.netplay_join, port, name, local_players);
-      m_screen_manager->push_screen(std::make_unique<netplay::NetStatusScreen>(std::move(session)));
+        net_game.join(*args.netplay_join, port, name);
+      m_screen_manager->push_screen(std::make_unique<netplay::NetLobbyScreen>());
     }
     else
     {

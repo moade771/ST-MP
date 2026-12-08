@@ -16,6 +16,9 @@
 
 #include "supertux/game_session.hpp"
 
+#include "netplay/net_game.hpp"
+#include "netplay/net_menus.hpp"
+
 #include <cfloat>
 #include <fmt/format.h>
 #include <stdexcept>
@@ -448,6 +451,10 @@ GameSession::get_fade_point(const Vector& position) const
 void
 GameSession::toggle_pause()
 {
+  // A LAN game can't pause: the other machines keep playing.
+  if (netplay::NetGame::get().in_game())
+    return;
+
   // Pause.
   if (!m_game_pause && !MenuManager::instance().is_active())
   {
@@ -599,13 +606,20 @@ GameSession::update(float dt_sec, const Controller& controller)
   }
   // Handle controller.
 
-  if (controller.pressed_any(Control::ESCAPE, Control::START))
+  if (netplay::NetGame::get().in_game())
+  {
+    // LAN game: Escape opens a menu on this machine only; the game can't
+    // pause or skip ahead, since the other machines keep playing.
+    if (controller.pressed_any(Control::ESCAPE, Control::START) && !MenuManager::instance().is_active())
+      MenuManager::instance().set_menu(std::make_unique<netplay::NetGameMenu>());
+  }
+  else if (controller.pressed_any(Control::ESCAPE, Control::START))
   {
     on_escape_press(controller.hold(Control::LEFT)
       || controller.hold(Control::RIGHT));
   }
 
-  if (controller.pressed(Control::CHEAT_MENU) &&
+  if (!netplay::NetGame::get().in_game() && controller.pressed(Control::CHEAT_MENU) &&
       (g_config->developer_mode || (Editor::current() && Editor::current()->is_testing_level()))
      )
   {
@@ -616,7 +630,7 @@ GameSession::update(float dt_sec, const Controller& controller)
     }
   }
 
-  if (controller.pressed(Control::DEBUG_MENU) && g_config->developer_mode)
+  if (!netplay::NetGame::get().in_game() && controller.pressed(Control::DEBUG_MENU) && g_config->developer_mode)
   {
     if (!MenuManager::instance().is_active())
     {

@@ -1,0 +1,117 @@
+//  SuperTux - Netplay
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "gui/menu.hpp"
+
+namespace netplay {
+
+/** Main menu > LAN Multiplayer: name, address, host or join. */
+class NetMenu final : public Menu
+{
+public:
+  NetMenu();
+  void menu_action(MenuItem& item) override;
+
+  /** Kept for the whole run, so the fields stay filled in. */
+  static std::string s_name;
+  static std::string s_address;
+  static int s_port;
+
+private:
+  enum { MNID_HOST = 1, MNID_JOIN };
+
+private:
+  NetMenu(const NetMenu&) = delete;
+  NetMenu& operator=(const NetMenu&) = delete;
+};
+
+/** The lobby's actions, shown at the right of the lobby screen. */
+class NetLobbyMenu final : public Menu
+{
+public:
+  enum class Kind { WAITING, HOST, CLIENT, FAILED };
+
+  explicit NetLobbyMenu(Kind kind);
+  void menu_action(MenuItem& item) override;
+  bool on_back_action() override;
+  void on_window_resize() override;
+
+  Kind get_kind() const { return m_kind; }
+  /** Keeps the Ready toggle in step with what the host says. */
+  void sync();
+
+private:
+  enum { MNID_CHOOSE_LEVEL = 1, MNID_START, MNID_READY, MNID_SEND, MNID_LEAVE };
+
+  Kind m_kind;
+  bool m_ready;
+  std::string m_chat;
+
+private:
+  NetLobbyMenu(const NetLobbyMenu&) = delete;
+  NetLobbyMenu& operator=(const NetLobbyMenu&) = delete;
+};
+
+/** Host: pick a level set (a folder under levels/). */
+class NetWorldMenu final : public Menu
+{
+public:
+  NetWorldMenu();
+  void menu_action(MenuItem& item) override;
+
+private:
+  std::vector<std::string> m_dirs;
+
+private:
+  NetWorldMenu(const NetWorldMenu&) = delete;
+  NetWorldMenu& operator=(const NetWorldMenu&) = delete;
+};
+
+/** Host: pick a level from one level set. */
+class NetLevelMenu final : public Menu
+{
+public:
+  NetLevelMenu(const std::string& dir, const std::string& title);
+  void menu_action(MenuItem& item) override;
+
+private:
+  std::vector<std::string> m_paths;
+
+private:
+  NetLevelMenu(const NetLevelMenu&) = delete;
+  NetLevelMenu& operator=(const NetLevelMenu&) = delete;
+};
+
+/** Escape during a LAN game. The game keeps running underneath. */
+class NetGameMenu final : public Menu
+{
+public:
+  NetGameMenu();
+  void menu_action(MenuItem& item) override;
+
+private:
+  enum { MNID_CONTINUE = 1, MNID_LEAVE };
+
+private:
+  NetGameMenu(const NetGameMenu&) = delete;
+  NetGameMenu& operator=(const NetGameMenu&) = delete;
+};
+
+} // namespace netplay

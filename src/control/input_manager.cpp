@@ -17,6 +17,8 @@
 
 #include "control/input_manager.hpp"
 
+#include <algorithm>
+
 #include "control/game_controller_manager.hpp"
 #include "control/joystick_config.hpp"
 #include "control/joystick_manager.hpp"
@@ -30,6 +32,7 @@ static constexpr int MAX_PLAYERS = 4;
 InputManager::InputManager(KeyboardConfig& keyboard_config,
                            JoystickConfig& joystick_config) :
   m_controllers(),
+  m_player_controllers(),
   m_use_game_controller(joystick_config.m_use_game_controller),
   keyboard_manager(new KeyboardManager(this, keyboard_config)),
   joystick_manager(new JoystickManager(this, joystick_config)),
@@ -53,6 +56,31 @@ Controller&
 InputManager::get_controller(int player_id)
 {
   return *m_controllers[player_id];
+}
+
+const Controller&
+InputManager::get_player_controller(int player_id) const
+{
+  if (player_id >= 0 && player_id < static_cast<int>(m_player_controllers.size()) &&
+      m_player_controllers[player_id])
+    return *m_player_controllers[player_id];
+  return *m_controllers[player_id];
+}
+
+void
+InputManager::set_player_controllers(std::vector<Controller*> controllers)
+{
+  m_player_controllers = std::move(controllers);
+}
+
+void
+InputManager::force_num_users(int count)
+{
+  count = std::max(count, 1);
+  while (get_num_users() < count)
+    m_controllers.push_back(std::make_unique<Controller>());
+  while (get_num_users() > count)
+    pop_user();
 }
 
 bool

@@ -22,6 +22,7 @@
 #include <sstream>
 #include <vector>
 
+#include "netplay/net_messages.hpp"
 #include "netplay/net_protocol.hpp"
 #include "netplay/net_session.hpp"
 
@@ -149,6 +150,60 @@ test_protocol(Report& r)
   r.check(sanitize_text("a\nb\tc", 10) == "a b c", "control characters are replaced");
   // "é" is two bytes (C3 A9); cutting at 2 bytes must not split it.
   r.check(sanitize_text("a\xC3\xA9", 2) == "a", "UTF-8 characters are not split");
+
+  r.section("Lobby and game messages");
+  StartMessage start;
+  start.seed = 0x12345678;
+  start.level_path = "levels/world1/intro.stl";
+  start.level_checksum = 0xCAFEBABE;
+  start.input_delay = 3;
+  start.slots = { { 0, 1 }, { 2, 2 } };
+  const auto start_bytes = encode(start);
+  const auto start_back = decode_start(start_bytes.data(), start_bytes.size());
+  r.check(start_back && start_back->seed == start.seed && start_back->level_path == start.level_path &&
+          start_back->level_checksum == start.level_checksum && start_back->input_delay == 3 &&
+          start_back->slots.size() == 2 && start_back->slots[1].peer_id == 2 && start_back->slots[1].local_players == 2,
+          "START round-trips");
+
+  StartMessage empty_start = start;
+  empty_start.slots.clear();
+  const auto empty_bytes = encode(empty_start);
+  r.check(!decode_start(empty_bytes.data(), empty_bytes.size()), "a START without players is rejected");
+
+  FrameMessage frame;
+  frame.frame = 123456;
+  frame.masks = { 0x1, 0x80000000u, 0x55 };
+  const auto frame_bytes = encode(frame);
+  const auto frame_back = decode_frame(frame_bytes.data(), frame_bytes.size());
+  r.check(frame_back && frame_back->frame == frame.frame && frame_back->masks == frame.masks, "FRAME round-trips");
+
+  HashMessage hash{ 90, 0xFEDCBA9876543210ull };
+  const auto hash_bytes = encode(hash);
+  const auto hash_back = decode_hash(hash_bytes.data(), hash_bytes.size());
+  r.check(hash_back && hash_back->frame == 90 && hash_back->hash == hash.hash, "HASH round-trips (64-bit)");
+
+  LobbyStateMessage lobby;
+  lobby.level_path = "levels/a.stl";
+  lobby.level_title = "A";
+  lobby.level_checksum = 7;
+  lobby.peers = { { 0, true, LevelStatus::OK }, { 1, false, LevelStatus::MISSING } };
+  const auto lobby_bytes = encode(lobby);
+  const auto lobby_back = decode_lobby_state(lobby_bytes.data(), lobby_bytes.size());
+  r.check(lobby_back && lobby_back->peers.size() == 2 && lobby_back->peers[0].ready &&
+          lobby_back->peers[1].level_status == LevelStatus::MISSING && lobby_back->level_title == "A",
+          "LOBBY_STATE round-trips");
+
+  bool game_truncations_rejected = true;
+  for (size_t n = 0; n < start_bytes.size(); ++n)
+    if (decode_start(start_bytes.data(), n))
+      game_truncations_rejected = false;
+  for (size_t n = 0; n < frame_bytes.size(); ++n)
+    if (decode_frame(frame_bytes.data(), n))
+      game_truncations_rejected = false;
+  r.check(game_truncations_rejected, "truncated game messages are rejected");
+  r.check(peek_type(frame_bytes.data(), frame_bytes.size()) == MessageType::FRAME &&
+          is_game_message(MessageType::FRAME) && !is_game_message(MessageType::CHAT),
+          "game messages are told apart from session messages");
 }
 
 void
@@ -232,6 +287,31 @@ test_sessions(Report& r)
   r.check(left_ok, "host and A are told that B left");
   r.check(host.session.get_peers().size() == 2 && a.session.get_peers().size() == 2,
           "B is gone from everyone's list");
+
+  r.section("Game messages through the session");
+  const uint8_t sender_id = a.session.get_local_id();
+  InputMessage input;
+  input.frame = 42;
+  input.masks = { 0x30 };
+  const auto input_bytes = encode(input);
+  a.session.send_to_host(CHANNEL_GAME, input_bytes);
+  r.check(pump({ &host, &a }, [&] {
+    return host.saw(Type::MESSAGE, [&](const NetSession::Event& e) { return e.peer_id == sender_id && e.data == input_bytes; });
+  }, 3000), "a client's message reaches the host, tagged with the sender");
+
+  const auto frame_to_all = encode(FrameMessage{ 42, { 0x30, 0x0 } });
+  host.session.broadcast(CHANNEL_GAME, frame_to_all);
+  r.check(pump({ &host, &a }, [&] {
+    return a.saw(Type::MESSAGE, [&](const NetSession::Event& e) { return e.peer_id == HOST_PEER_ID && e.data == frame_to_all; });
+  }, 3000), "the host's broadcast reaches clients");
+
+  host.session.set_accepting_joins(false);
+  Node during_game{ "during game" };
+  during_game.session.join("127.0.0.1", TEST_PORT, "Latecomer", 1);
+  pump({ &host, &a, &during_game }, [&] { return during_game.session.get_state() == NetSession::State::FAILED; }, 5000);
+  r.check(during_game.session.get_error().find("in progress") != std::string::npos,
+          "joining during a game is refused");
+  host.session.set_accepting_joins(true);
 
   r.section("Rejections");
 

@@ -1,0 +1,1192 @@
+//  SuperTux - Netplay
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#include "netplay/net_game.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <optional>
+#include <physfs.h>
+
+#include "control/controller.hpp"
+#include "control/input_manager.hpp"
+#include "gui/menu_manager.hpp"
+#include "math/random.hpp"
+#include "netplay/state_hash.hpp"
+#include "netplay/sync_mode.hpp"
+#include "supertux/game_session.hpp"
+#include "supertux/globals.hpp"
+#include "supertux/level_parser.hpp"
+#include "supertux/player_status.hpp"
+#include "supertux/profile_manager.hpp"
+#include "supertux/resources.hpp"
+#include "supertux/savegame.hpp"
+#include "supertux/screen_fade.hpp"
+#include "supertux/screen_manager.hpp"
+#include "util/log.hpp"
+#include "video/color.hpp"
+#include "video/drawing_context.hpp"
+#include "video/font.hpp"
+#include "video/layer.hpp"
+#include "video/video_system.hpp"
+
+namespace netplay {
+
+namespace {
+
+constexpr size_t MAX_LOG_LINES = 10;
+/** Inputs further ahead than this are refused (a broken or hostile peer). */
+constexpr uint32_t MAX_FRAMES_AHEAD = 600;
+/** Old checksums kept for comparing late arrivals. */
+constexpr uint32_t HASH_HISTORY = 600;
+
+/** Controls that never reach the shared simulation: they open local menus
+    or tools, and would make machines differ. */
+bool
+is_local_only(Control control)
+{
+  switch (control)
+  {
+    case Control::ESCAPE:
+    case Control::START:
+    case Control::CHEAT_MENU:
+    case Control::DEBUG_MENU:
+    case Control::CONSOLE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** FNV-1a over the file's bytes; nullopt if it can't be read. */
+std::optional<uint32_t>
+file_checksum(const std::string& path)
+{
+  if (path.empty())
+    return std::nullopt;
+  PHYSFS_File* file = PHYSFS_openRead(path.c_str());
+  if (!file)
+    return std::nullopt;
+
+  uint32_t hash = 2166136261u;
+  uint8_t buffer[4096];
+  PHYSFS_sint64 count;
+  while ((count = PHYSFS_readBytes(file, buffer, sizeof(buffer))) > 0)
+  {
+    for (PHYSFS_sint64 i = 0; i < count; ++i)
+    {
+      hash ^= buffer[i];
+      hash *= 16777619u;
+    }
+  }
+  const bool ok = count == 0;
+  PHYSFS_close(file);
+  if (!ok)
+    return std::nullopt;
+  return hash;
+}
+
+void
+apply_viewport_change()
+{
+  if (VideoSystem::current())
+    VideoSystem::current()->apply_config();
+  if (ScreenManager::current())
+    ScreenManager::current()->on_window_resize();
+}
+
+} // namespace
+
+NetGame&
+NetGame::get()
+{
+  static NetGame instance;
+  return instance;
+}
+
+NetGame::NetGame() :
+  m_session(),
+  m_phase(Phase::NONE),
+  m_log(),
+  m_notice(),
+  m_revision(0),
+  m_level_path(),
+  m_level_title(),
+  m_level_checksum(0),
+  m_lobby(),
+  m_ready(false),
+  m_local_level_status(LevelStatus::UNKNOWN),
+  m_slots(),
+  m_total_players(0),
+  m_local_base(0),
+  m_local_count(0),
+  m_input_delay(INPUT_DELAY),
+  m_frame(0),
+  m_frames(),
+  m_pending_inputs(),
+  m_hashes(),
+  m_peer_hashes(),
+  m_hashes_compared(0),
+  m_controllers(),
+  m_savegame(),
+  m_game_session(nullptr),
+  m_saved_game_time(0.0f),
+  m_saved_num_users(1),
+  m_stalled(false),
+  m_stall_start(),
+  m_game_was_ended(false),
+  m_bot_rng(),
+  m_bot_held(),
+  m_bot_timer(),
+  m_automation(),
+  m_automation_done_at(),
+  m_automation_finishing(false),
+  m_result_written(false)
+{
+}
+
+// ---------------------------------------------------------------- session
+
+bool
+NetGame::host(uint16_t port, const std::string& name)
+{
+  leave();
+  reset_lobby();
+  m_session = std::make_unique<NetSession>();
+  const int local_players = InputManager::current() ? InputManager::current()->get_num_users() : 1;
+  m_phase = Phase::LOBBY;
+  if (!m_session->host(port, name, local_players))
+  {
+    add_log(m_session->get_error());
+    return false;
+  }
+  add_log("Hosting on UDP port " + std::to_string(port) + ". Pick a level, then start when everyone is ready.");
+  return true;
+}
+
+bool
+NetGame::join(const std::string& address, uint16_t port, const std::string& name)
+{
+  leave();
+  reset_lobby();
+  m_session = std::make_unique<NetSession>();
+  const int local_players = InputManager::current() ? InputManager::current()->get_num_users() : 1;
+  m_phase = Phase::LOBBY;
+  if (!m_session->join(address, port, name, local_players))
+  {
+    add_log(m_session->get_error());
+    return false;
+  }
+  add_log("Connecting to " + address + ":" + std::to_string(port) + "...");
+  return true;
+}
+
+void
+NetGame::leave()
+{
+  if (in_game())
+    end_game("You left the game.");
+
+  if (m_session)
+  {
+    m_session->close();
+    m_session.reset();
+  }
+
+  // During a game, restore_after_game() finishes the job once the game
+  // screen is gone.
+  if (m_phase != Phase::ENDING)
+    m_phase = Phase::NONE;
+  touch();
+}
+
+bool
+NetGame::is_host() const
+{
+  return m_session && m_session->get_role() == NetSession::Role::HOST;
+}
+
+bool
+NetGame::is_connected() const
+{
+  return m_session && m_session->get_state() == NetSession::State::CONNECTED;
+}
+
+std::string
+NetGame::get_status_text() const
+{
+  if (!m_session)
+    return "Not connected";
+  switch (m_session->get_state())
+  {
+    case NetSession::State::IDLE: return "Not connected";
+    case NetSession::State::CONNECTING: return "Connecting to the host...";
+    case NetSession::State::CONNECTED:
+      if (is_host())
+        return "Hosting on UDP port " + std::to_string(m_session->get_port());
+      return "Connected";
+    case NetSession::State::FAILED: return "Could not join: " + m_session->get_error();
+    case NetSession::State::CLOSED: return "Session ended: " + m_session->get_error();
+  }
+  return "";
+}
+
+void
+NetGame::reset_lobby()
+{
+  m_level_path.clear();
+  m_level_title.clear();
+  m_level_checksum = 0;
+  m_lobby.clear();
+  m_ready = false;
+  m_local_level_status = LevelStatus::UNKNOWN;
+  m_notice.clear();
+  m_log.clear();
+  touch();
+}
+
+void
+NetGame::add_log(const std::string& line)
+{
+  log_warning << "Netplay: " << line << std::endl;
+  m_log.push_back(line);
+  while (m_log.size() > MAX_LOG_LINES)
+    m_log.pop_front();
+  touch();
+}
+
+std::string
+NetGame::peer_name(uint8_t id) const
+{
+  if (m_session)
+    for (const auto& p : m_session->get_peers())
+      if (p.info.id == id)
+        return p.info.name;
+  return "Player " + std::to_string(static_cast<int>(id) + 1);
+}
+
+// ---------------------------------------------------------------- lobby
+
+std::vector<NetGame::LobbyPeer>
+NetGame::get_lobby_peers() const
+{
+  std::vector<LobbyPeer> out;
+  if (!m_session)
+    return out;
+  for (const auto& p : m_session->get_peers())
+  {
+    LobbyPeer peer;
+    peer.info = p.info;
+    peer.ping_ms = p.ping_ms;
+    peer.is_self = p.is_self;
+    const auto it = m_lobby.find(p.info.id);
+    if (it != m_lobby.end())
+    {
+      peer.ready = it->second.ready;
+      peer.level_status = it->second.level_status;
+    }
+    if (p.info.id == HOST_PEER_ID)
+    {
+      // The host is ready by definition: starting is its call.
+      peer.ready = true;
+      peer.level_status = m_level_path.empty() ? LevelStatus::UNKNOWN : LevelStatus::OK;
+    }
+    out.push_back(peer);
+  }
+  return out;
+}
+
+void
+NetGame::select_level(const std::string& path)
+{
+  if (!is_host() || m_phase != Phase::LOBBY)
+    return;
+
+  const auto checksum = file_checksum(path);
+  if (!checksum)
+  {
+    add_log("Could not read level '" + path + "'.");
+    return;
+  }
+
+  m_level_path = path;
+  m_level_checksum = *checksum;
+  try
+  {
+    m_level_title = sanitize_text(LevelParser::get_level_name(path), MAX_LEVEL_TITLE_LENGTH);
+  }
+  catch (const std::exception&)
+  {
+    m_level_title.clear();
+  }
+  if (m_level_title.empty())
+    m_level_title = path;
+
+  for (auto& [id, state] : m_lobby)
+  {
+    state.ready = false;
+    state.level_status = LevelStatus::UNKNOWN;
+  }
+  add_log("Level: " + m_level_title);
+  host_broadcast_lobby();
+}
+
+void
+NetGame::set_ready(bool ready)
+{
+  if (is_host() || !is_connected() || m_phase != Phase::LOBBY)
+    return;
+  if (ready && m_local_level_status != LevelStatus::OK)
+  {
+    add_log(m_level_path.empty() ? "The host has not picked a level yet."
+                                 : "You can't be ready: this machine " + level_status_to_string(m_local_level_status) + ".");
+    return;
+  }
+  m_ready = ready;
+  ReadyMessage msg;
+  msg.ready = m_ready;
+  msg.level_status = m_local_level_status;
+  msg.level_checksum = m_level_checksum;
+  m_session->send_to_host(CHANNEL_CONTROL, encode(msg));
+  touch();
+}
+
+bool
+NetGame::can_start(std::string* why) const
+{
+  auto fail = [why](const std::string& reason) {
+    if (why)
+      *why = reason;
+    return false;
+  };
+
+  if (!is_host() || !is_connected())
+    return fail("Only the host can start the game.");
+  if (m_phase != Phase::LOBBY)
+    return fail("A game is already running.");
+  if (m_level_path.empty())
+    return fail("Pick a level first.");
+  for (const auto& peer : get_lobby_peers())
+  {
+    if (peer.info.id == HOST_PEER_ID)
+      continue;
+    if (peer.level_status != LevelStatus::OK)
+      return fail(peer.info.name + " " + level_status_to_string(peer.level_status) + ".");
+    if (!peer.ready)
+      return fail("Waiting for " + peer.info.name + " to be ready.");
+  }
+  return true;
+}
+
+bool
+NetGame::start_game()
+{
+  std::string why;
+  if (!can_start(&why))
+  {
+    add_log(why);
+    return false;
+  }
+
+  std::random_device device;
+  StartMessage start;
+  start.seed = ((device() ^ static_cast<uint32_t>(std::time(nullptr))) & 0x7FFFFFFFu) | 1u;
+  start.level_path = m_level_path;
+  start.level_checksum = m_level_checksum;
+  start.input_delay = INPUT_DELAY;
+  for (const auto& p : m_session->get_peers())
+    start.slots.push_back({ p.info.id, p.info.local_players });
+
+  m_session->broadcast(CHANNEL_CONTROL, encode(start));
+  begin_game(start);
+  return true;
+}
+
+void
+NetGame::send_chat(const std::string& text)
+{
+  if (m_session)
+    m_session->send_chat(text);
+}
+
+void
+NetGame::host_broadcast_lobby()
+{
+  if (!is_host())
+    return;
+  LobbyStateMessage msg;
+  msg.level_path = m_level_path;
+  msg.level_title = m_level_title;
+  msg.level_checksum = m_level_checksum;
+  for (const auto& peer : get_lobby_peers())
+    msg.peers.push_back({ peer.info.id, peer.ready, peer.level_status });
+  m_session->broadcast(CHANNEL_CONTROL, encode(msg));
+  touch();
+}
+
+LevelStatus
+NetGame::check_level(const std::string& path, uint32_t checksum) const
+{
+  if (path.empty())
+    return LevelStatus::UNKNOWN;
+  const auto ours = file_checksum(path);
+  if (!ours)
+    return LevelStatus::MISSING;
+  return *ours == checksum ? LevelStatus::OK : LevelStatus::DIFFERENT;
+}
+
+void
+NetGame::client_answer_level()
+{
+  m_local_level_status = check_level(m_level_path, m_level_checksum);
+  m_ready = false;
+  ReadyMessage msg;
+  msg.ready = false;
+  msg.level_status = m_local_level_status;
+  msg.level_checksum = m_level_checksum;
+  m_session->send_to_host(CHANNEL_CONTROL, encode(msg));
+  if (!m_level_path.empty() && m_local_level_status != LevelStatus::OK)
+    add_log("This machine " + level_status_to_string(m_local_level_status) + " (" + m_level_path + ").");
+}
+
+// ---------------------------------------------------------------- events
+
+void
+NetGame::pump()
+{
+  if (!m_session)
+    return;
+
+  m_session->poll(m_stalled ? 1 : 0);
+  for (const auto& event : m_session->take_events())
+  {
+    handle_event(event);
+    if (!m_session)
+      return; // An event made us leave.
+  }
+
+  run_automation();
+}
+
+void
+NetGame::handle_event(const NetSession::Event& event)
+{
+  using Type = NetSession::Event::Type;
+  switch (event.type)
+  {
+    case Type::CONNECTED:
+      add_log("You joined " + peer_name(HOST_PEER_ID) + "'s game.");
+      break;
+
+    case Type::PEER_JOINED:
+      add_log(event.text + " joined.");
+      if (is_host())
+      {
+        m_lobby[event.peer_id] = LobbyPeerState{ event.peer_id, false, LevelStatus::UNKNOWN };
+        host_broadcast_lobby();
+      }
+      break;
+
+    case Type::PEER_LEFT:
+      add_log(event.text + " left.");
+      if (is_host())
+      {
+        m_lobby.erase(event.peer_id);
+        if (in_game())
+        {
+          GameEndMessage end;
+          end.reason = GameEndReason::PEER_LEFT;
+          end.frame = m_frame;
+          end.detail = event.text + " left";
+          m_session->broadcast(CHANNEL_CONTROL, encode(end));
+          end_game(event.text + " left, so the game was stopped.");
+        }
+        host_broadcast_lobby();
+      }
+      // Clients get a GAME_END from the host if a game was running.
+      break;
+
+    case Type::CHAT:
+      add_log(peer_name(event.peer_id) + ": " + event.text);
+      break;
+
+    case Type::REJECTED:
+      add_log("The host refused: " + event.text);
+      break;
+
+    case Type::DISCONNECTED:
+      add_log(event.text);
+      if (in_game())
+        end_game(event.text);
+      break;
+
+    case Type::MESSAGE:
+      handle_message(event.peer_id, event.data);
+      break;
+  }
+}
+
+void
+NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
+{
+  const auto type = peek_type(data.data(), data.size());
+  if (!type)
+    return;
+
+  if (is_host())
+  {
+    switch (*type)
+    {
+      case MessageType::READY:
+        if (auto msg = decode_ready(data.data(), data.size()))
+        {
+          auto it = m_lobby.find(from);
+          if (it == m_lobby.end() || msg->level_checksum != m_level_checksum || m_phase != Phase::LOBBY)
+            return; // About another level, or too late.
+          it->second.level_status = msg->level_status;
+          it->second.ready = msg->ready && msg->level_status == LevelStatus::OK;
+          host_broadcast_lobby();
+        }
+        break;
+
+      case MessageType::INPUT:
+        if (auto msg = decode_input(data.data(), data.size()))
+          if (in_game())
+            host_add_input(from, msg->frame, msg->masks);
+        break;
+
+      case MessageType::HASH:
+        if (auto msg = decode_hash(data.data(), data.size()))
+          if (in_game())
+            host_check_hash(from, msg->frame, msg->hash);
+        break;
+
+      default:
+        break; // Host-only messages coming from a client: ignore.
+    }
+    return;
+  }
+
+  if (from != HOST_PEER_ID)
+    return;
+
+  switch (*type)
+  {
+    case MessageType::LOBBY_STATE:
+      if (auto msg = decode_lobby_state(data.data(), data.size()))
+      {
+        const bool level_changed = msg->level_path != m_level_path || msg->level_checksum != m_level_checksum;
+        m_level_path = msg->level_path;
+        m_level_title = msg->level_title;
+        m_level_checksum = msg->level_checksum;
+        m_lobby.clear();
+        for (const auto& peer : msg->peers)
+          m_lobby[peer.id] = peer;
+        const auto self = m_lobby.find(m_session->get_local_id());
+        if (self != m_lobby.end())
+          m_ready = self->second.ready;
+        if (level_changed && m_phase == Phase::LOBBY)
+          client_answer_level();
+        touch();
+      }
+      break;
+
+    case MessageType::START:
+      if (auto msg = decode_start(data.data(), data.size()))
+        if (m_phase == Phase::LOBBY)
+          begin_game(*msg);
+      break;
+
+    case MessageType::FRAME:
+      if (auto msg = decode_frame(data.data(), data.size()))
+        if (in_game() && static_cast<int>(msg->masks.size()) == m_total_players && msg->frame >= m_frame)
+          m_frames[msg->frame] = msg->masks;
+      break;
+
+    case MessageType::GAME_END:
+      if (auto msg = decode_game_end(data.data(), data.size()))
+      {
+        std::string text = game_end_reason_to_string(msg->reason);
+        if (!msg->detail.empty())
+          text += " (" + msg->detail + ")";
+        if (msg->reason == GameEndReason::DESYNC)
+          write_result("DESYNC at frame " + std::to_string(msg->frame));
+        end_game(text + ".");
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------- game
+
+void
+NetGame::begin_game(const StartMessage& start)
+{
+  InputManager* input = InputManager::current();
+  if (!input || !ScreenManager::current())
+    return;
+
+  const uint8_t self = m_session->get_local_id();
+  int base = 0;
+  int count = -1;
+  for (const auto& slot : start.slots)
+  {
+    if (slot.peer_id == self)
+    {
+      count = slot.local_players;
+      break;
+    }
+    base += slot.local_players;
+  }
+  if (count < 0)
+  {
+    add_log("The host started a game without us.");
+    return;
+  }
+  if (!is_host() && check_level(start.level_path, start.level_checksum) != LevelStatus::OK)
+  {
+    add_log("Can't play: this machine " +
+            level_status_to_string(check_level(start.level_path, start.level_checksum)) + ".");
+    leave();
+    return;
+  }
+
+  m_slots = start.slots;
+  m_total_players = 0;
+  for (const auto& slot : m_slots)
+    m_total_players += slot.local_players;
+  m_local_base = base;
+  m_local_count = count;
+  m_input_delay = start.input_delay;
+  m_frame = 0;
+  m_frames.clear();
+  m_pending_inputs.clear();
+  m_hashes.clear();
+  m_peer_hashes.clear();
+  m_hashes_compared = 0;
+  m_stalled = false;
+  m_game_was_ended = false;
+  m_notice.clear();
+  m_automation_finishing = false;
+  m_result_written = false;
+
+  // The first frames have no inputs yet: nobody pressed anything.
+  for (uint32_t f = 0; f < m_input_delay; ++f)
+    m_frames[f] = std::vector<uint32_t>(static_cast<size_t>(m_total_players), 0);
+
+  m_bot_rng.seed(12345u + self);
+  m_bot_held.assign(static_cast<size_t>(m_local_count), 0);
+  m_bot_timer.assign(static_cast<size_t>(m_local_count), 0);
+
+  // One player per slot. Players read these controllers; the physical
+  // keyboard and pads keep driving the local users' controllers, which we
+  // only read.
+  m_saved_num_users = input->get_num_users();
+  input->force_num_users(m_total_players);
+  m_controllers.clear();
+  std::vector<Controller*> routed;
+  for (int i = 0; i < m_total_players; ++i)
+  {
+    m_controllers.push_back(std::make_unique<Controller>());
+    routed.push_back(m_controllers.back().get());
+  }
+  input->set_player_controllers(routed);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto ms_since = [](std::chrono::steady_clock::time_point t) {
+    return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count());
+  };
+
+  // Same screen size, settings and starting point on every machine.
+  set_sync_mode(true);
+  apply_viewport_change();
+  log_warning << "Netplay: viewport switched in " << ms_since(t0) << " ms" << std::endl;
+
+  m_saved_game_time = g_game_time;
+  g_game_time = 0.0f;
+  gameRandom.seed(static_cast<int>(start.seed));
+  graphicsRandom.seed(0);
+
+  m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(), "");
+  m_savegame->get_player_status().reset(m_total_players);
+
+  try
+  {
+    auto session = std::make_unique<GameSession>(start.level_path, *m_savegame);
+    session->skip_intro();
+    session->restart_level();
+    log_warning << "Netplay: level loaded after " << ms_since(t0) << " ms" << std::endl;
+    m_game_session = session.get();
+    MenuManager::instance().clear_menu_stack();
+    ScreenManager::current()->push_screen(std::move(session));
+  }
+  catch (const std::exception& err)
+  {
+    add_log(std::string("Could not load the level: ") + err.what());
+    m_game_session = nullptr;
+    restore_after_game();
+    leave();
+    return;
+  }
+
+  if (is_host())
+    m_session->set_accepting_joins(false);
+
+  m_phase = Phase::STARTING;
+  add_log("Game started with " + std::to_string(m_total_players) + " player(s).");
+}
+
+void
+NetGame::end_game(const std::string& notice)
+{
+  if (!in_game())
+    return;
+
+  m_notice = notice;
+  add_log(notice);
+  m_game_was_ended = true;
+  m_phase = Phase::ENDING;
+  m_stalled = false;
+  write_result("ENDED: " + notice);
+
+  MenuManager::instance().clear_menu_stack();
+  if (m_game_session && ScreenManager::current())
+    ScreenManager::current()->pop_screen();
+}
+
+void
+NetGame::on_back_in_lobby()
+{
+  if (m_phase == Phase::STARTING || m_phase == Phase::PLAYING || m_phase == Phase::ENDING)
+  {
+    if (!m_game_was_ended)
+    {
+      m_notice = "The level is over. Pick the next one!";
+      add_log("The level is over.");
+    }
+    restore_after_game();
+  }
+}
+
+void
+NetGame::restore_after_game()
+{
+  if (InputManager* input = InputManager::current())
+  {
+    input->set_player_controllers({});
+    input->force_num_users(m_saved_num_users);
+  }
+  m_controllers.clear();
+
+  set_sync_mode(false);
+  apply_viewport_change();
+
+  // Game time ran from 0; continue the menus' clock from where it stopped.
+  g_game_time = m_saved_game_time + std::max(0.0f, g_game_time);
+
+  m_game_session = nullptr;
+  m_savegame.reset();
+  m_frames.clear();
+  m_pending_inputs.clear();
+  m_hashes.clear();
+  m_peer_hashes.clear();
+  m_stalled = false;
+
+  m_phase = m_session ? Phase::LOBBY : Phase::NONE;
+  m_ready = false;
+  if (is_host())
+  {
+    m_session->set_accepting_joins(true);
+    for (auto& [id, state] : m_lobby)
+      state.ready = false;
+    host_broadcast_lobby();
+  }
+  touch();
+}
+
+void
+NetGame::leave_game()
+{
+  if (!in_game())
+    return;
+  if (is_host())
+  {
+    GameEndMessage end;
+    end.reason = GameEndReason::ABORTED;
+    end.frame = m_frame;
+    m_session->broadcast(CHANNEL_CONTROL, encode(end));
+    end_game("You stopped the game.");
+  }
+  else
+  {
+    // The game can't go on without our inputs, so leaving the game means
+    // leaving the session; the host sends everyone else back to the lobby.
+    leave();
+  }
+}
+
+uint32_t
+NetGame::sample_local_mask(int local_index)
+{
+  if (m_automation.bot)
+    return bot_mask(local_index);
+
+  InputManager* input = InputManager::current();
+  if (!input || local_index >= input->get_num_users())
+    return 0;
+  // While this machine's menu is open, its players stand still.
+  if (MenuManager::instance().is_active())
+    return 0;
+
+  const Controller& controller = input->get_controller(local_index);
+  uint32_t mask = 0;
+  for (int c = 0; c < static_cast<int>(Control::CONTROLCOUNT); ++c)
+  {
+    const Control control = static_cast<Control>(c);
+    if (!is_local_only(control) && controller.hold(control))
+      mask |= (1u << c);
+  }
+  return mask;
+}
+
+uint32_t
+NetGame::bot_mask(int local_index)
+{
+  // Same idea as the replay bot: mostly runs right, jumps often.
+  auto bit = [](Control c) { return 1u << static_cast<int>(c); };
+  auto roll = [this](uint32_t n) { return static_cast<uint32_t>(m_bot_rng() % n); };
+
+  uint32_t& held = m_bot_held[static_cast<size_t>(local_index)];
+  int& timer = m_bot_timer[static_cast<size_t>(local_index)];
+
+  if (--timer <= 0)
+  {
+    held &= ~(bit(Control::LEFT) | bit(Control::RIGHT) | bit(Control::DOWN));
+    const uint32_t move = roll(100);
+    if (move < 70)
+      held |= bit(Control::RIGHT);
+    else if (move < 85)
+      held |= bit(Control::LEFT);
+    else if (move < 90)
+      held |= bit(Control::DOWN);
+    timer = 20 + static_cast<int>(roll(60));
+  }
+  if (held & bit(Control::JUMP))
+  {
+    if (roll(100) < 8)
+      held &= ~bit(Control::JUMP);
+  }
+  else if (roll(100) < 6)
+  {
+    held |= bit(Control::JUMP);
+  }
+  if (held & bit(Control::ACTION))
+    held &= ~bit(Control::ACTION);
+  else if (roll(100) < 3)
+    held |= bit(Control::ACTION);
+  return held;
+}
+
+void
+NetGame::host_add_input(uint8_t peer_id, uint32_t frame, const std::vector<uint32_t>& masks)
+{
+  if (frame < m_frame || frame > m_frame + MAX_FRAMES_AHEAD || m_frames.count(frame))
+    return;
+
+  const auto slot = std::find_if(m_slots.begin(), m_slots.end(),
+                                 [peer_id](const GameSlot& s) { return s.peer_id == peer_id; });
+  if (slot == m_slots.end() || masks.size() != slot->local_players)
+    return;
+
+  auto& pending = m_pending_inputs[frame];
+  pending[peer_id] = masks;
+  if (pending.size() < m_slots.size())
+    return;
+
+  // Everyone's buttons for this frame are in: put them in slot order.
+  FrameMessage full;
+  full.frame = frame;
+  for (const auto& s : m_slots)
+  {
+    const auto& part = pending[s.peer_id];
+    full.masks.insert(full.masks.end(), part.begin(), part.end());
+  }
+  m_frames[frame] = full.masks;
+  m_pending_inputs.erase(frame);
+  m_session->broadcast(CHANNEL_GAME, encode(full));
+}
+
+void
+NetGame::host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash)
+{
+  const auto ours = m_hashes.find(frame);
+  if (ours == m_hashes.end())
+  {
+    // We have not simulated that frame yet (or it is too old to check).
+    if (frame >= m_frame)
+      m_peer_hashes[frame][peer_id] = hash;
+    return;
+  }
+  if (ours->second != hash)
+    on_desync(frame, peer_name(peer_id));
+  else
+    ++m_hashes_compared;
+}
+
+void
+NetGame::on_desync(uint32_t frame, const std::string& who)
+{
+  if (!in_game())
+    return;
+  log_warning << "Netplay: DESYNC with " << who << " at frame " << frame << std::endl;
+  write_result("DESYNC at frame " + std::to_string(frame) + " with " + who);
+  GameEndMessage end;
+  end.reason = GameEndReason::DESYNC;
+  end.frame = frame;
+  end.detail = "frame " + std::to_string(frame) + ", " + who;
+  m_session->broadcast(CHANNEL_CONTROL, encode(end));
+  end_game("The game went out of sync with " + who + " (frame " + std::to_string(frame) + ").");
+}
+
+bool
+NetGame::can_step()
+{
+  if (m_phase == Phase::STARTING)
+  {
+    // Hold every step until the level's screen is up, so all machines start
+    // frame 0 from the same state.
+    ScreenManager* screens = ScreenManager::current();
+    if (!screens || !m_game_session || !screens->is_top_screen(m_game_session) ||
+        screens->has_pending_actions())
+      return false;
+    m_phase = Phase::PLAYING;
+    touch();
+  }
+
+  if (m_phase != Phase::PLAYING)
+    return true;
+
+  if (m_automation_finishing)
+    return false;
+
+  const bool ready = m_frames.count(m_frame) != 0;
+  if (!ready && !m_stalled)
+  {
+    m_stalled = true;
+    m_stall_start = std::chrono::steady_clock::now();
+  }
+  else if (ready)
+  {
+    m_stalled = false;
+  }
+  return ready;
+}
+
+void
+NetGame::before_step()
+{
+  if (m_phase != Phase::PLAYING)
+    return;
+
+  // Our buttons now take effect input_delay frames from now.
+  const uint32_t target = m_frame + m_input_delay;
+  std::vector<uint32_t> masks;
+  for (int i = 0; i < m_local_count; ++i)
+    masks.push_back(sample_local_mask(i));
+
+  if (is_host())
+  {
+    host_add_input(HOST_PEER_ID, target, masks);
+  }
+  else
+  {
+    InputMessage msg;
+    msg.frame = target;
+    msg.masks = masks;
+    m_session->send_to_host(CHANNEL_GAME, encode(msg));
+  }
+
+  // Everyone's buttons for this frame drive the players.
+  const auto& frame = m_frames[m_frame];
+  for (int p = 0; p < m_total_players && p < static_cast<int>(frame.size()); ++p)
+  {
+    Controller& controller = *m_controllers[static_cast<size_t>(p)];
+    controller.update();
+    for (int c = 0; c < static_cast<int>(Control::CONTROLCOUNT); ++c)
+      controller.set_control(static_cast<Control>(c), (frame[static_cast<size_t>(p)] & (1u << c)) != 0);
+  }
+}
+
+void
+NetGame::after_step()
+{
+  if (m_phase != Phase::PLAYING)
+    return;
+
+  if (m_frame % HASH_INTERVAL == 0 && m_game_session && m_game_session->has_current_sector())
+  {
+    uint64_t hash = compute_state_hash(*m_game_session);
+    // Test aid: SUPERTUX_NETPLAY_FAKE_DESYNC=N makes a client report a wrong
+    // checksum from frame N on, to check that desyncs are caught.
+    static const char* fake_desync = std::getenv("SUPERTUX_NETPLAY_FAKE_DESYNC");
+    if (fake_desync && !is_host() && m_frame >= static_cast<uint32_t>(std::atoi(fake_desync)))
+      hash ^= 1;
+    if (is_host())
+    {
+      m_hashes[m_frame] = hash;
+      const auto early = m_peer_hashes.find(m_frame);
+      if (early != m_peer_hashes.end())
+      {
+        const auto arrivals = early->second;
+        m_peer_hashes.erase(early);
+        for (const auto& [peer, theirs] : arrivals)
+          host_check_hash(peer, m_frame, theirs);
+      }
+      while (!m_hashes.empty() && m_hashes.begin()->first + HASH_HISTORY < m_frame)
+        m_hashes.erase(m_hashes.begin());
+    }
+    else
+    {
+      HashMessage msg;
+      msg.frame = m_frame;
+      msg.hash = hash;
+      m_session->send_to_host(CHANNEL_GAME, encode(msg));
+    }
+  }
+
+  if (m_phase != Phase::PLAYING)
+    return; // A desync was found just now.
+
+  m_frames.erase(m_frame);
+  ++m_frame;
+}
+
+void
+NetGame::draw_overlay(DrawingContext& context) const
+{
+  if (m_phase != Phase::PLAYING || !m_stalled || m_automation_finishing)
+    return;
+  const auto waited = std::chrono::steady_clock::now() - m_stall_start;
+  if (waited < std::chrono::milliseconds(250))
+    return;
+
+  std::string text;
+  if (is_host())
+  {
+    std::vector<std::string> missing;
+    const auto pending = m_pending_inputs.find(m_frame);
+    for (const auto& slot : m_slots)
+      if (pending == m_pending_inputs.end() || !pending->second.count(slot.peer_id))
+        missing.push_back(peer_name(slot.peer_id));
+    text = "Waiting for ";
+    for (size_t i = 0; i < missing.size(); ++i)
+      text += (i ? ", " : "") + missing[i];
+    text += "...";
+  }
+  else
+  {
+    text = "Waiting for the host...";
+  }
+
+  const float width = context.get_width();
+  const float height = Resources::normal_font->get_height() + 16.0f;
+  context.color().draw_filled_rect(Rectf(0.0f, 0.0f, width, height), Color(0.0f, 0.0f, 0.0f, 0.6f), LAYER_GUI + 10);
+  context.color().draw_text(Resources::normal_font, text, Vector(width / 2.0f, 8.0f), ALIGN_CENTER,
+                            LAYER_GUI + 11, Color(1.0f, 0.9f, 0.4f));
+}
+
+// ---------------------------------------------------------------- tests
+
+void
+NetGame::run_automation()
+{
+  const Automation& a = m_automation;
+  if (a.result_file.empty() && a.level.empty() && !a.auto_ready && a.start_when_machines <= 0)
+    return;
+
+  if (m_phase == Phase::LOBBY && is_connected())
+  {
+    if (is_host())
+    {
+      if (!a.level.empty() && m_level_path != a.level)
+        select_level(a.level);
+      if (a.start_when_machines > 0 && m_session->get_peers().size() >= static_cast<size_t>(a.start_when_machines) &&
+          can_start())
+        start_game();
+    }
+    else if (a.auto_ready && !m_ready && m_local_level_status == LevelStatus::OK)
+    {
+      set_ready(true);
+    }
+  }
+
+  if (m_phase == Phase::PLAYING && a.max_frames > 0 && m_frame >= a.max_frames && !m_automation_finishing)
+  {
+    m_automation_finishing = true;
+    m_automation_done_at = std::chrono::steady_clock::now();
+  }
+
+  if (m_automation_finishing)
+  {
+    // Give the last checksums time to arrive, then report and quit.
+    if (std::chrono::steady_clock::now() - m_automation_done_at < std::chrono::seconds(2))
+      return;
+    if (is_host())
+      write_result("VERIFIED: " + std::to_string(m_frame) + " frames, " + std::to_string(m_hashes_compared) +
+                   " checksums matched");
+    else
+      write_result("FINISHED: " + std::to_string(m_frame) + " frames");
+    m_automation_finishing = false;
+    m_automation = Automation();
+    if (ScreenManager::current())
+      ScreenManager::current()->quit();
+  }
+
+  if (m_phase == Phase::LOBBY && m_result_written)
+  {
+    // The game ended early (desync, someone left); the outcome is written.
+    m_automation = Automation();
+    if (ScreenManager::current())
+      ScreenManager::current()->quit();
+    return;
+  }
+
+  if (m_phase == Phase::LOBBY && m_session && (m_session->get_state() == NetSession::State::FAILED ||
+                                               m_session->get_state() == NetSession::State::CLOSED))
+  {
+    write_result("FAILED: " + get_status_text());
+    m_automation = Automation();
+    if (ScreenManager::current())
+      ScreenManager::current()->quit();
+  }
+}
+
+void
+NetGame::write_result(const std::string& text)
+{
+  if (m_automation.result_file.empty() || m_result_written)
+    return;
+  m_result_written = true;
+  std::ofstream out(m_automation.result_file, std::ios::trunc);
+  out << text << "\n";
+  log_warning << "Netplay result: " << text << std::endl;
+}
+
+} // namespace netplay

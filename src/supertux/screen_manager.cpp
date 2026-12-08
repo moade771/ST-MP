@@ -18,6 +18,8 @@
 
 #include "supertux/screen_manager.hpp"
 
+#include <algorithm>
+
 #include "addon/addon_manager.hpp"
 #include "audio/sound_manager.hpp"
 #include "control/input_manager.hpp"
@@ -41,6 +43,7 @@
 #include "supertux/menu/menu_storage.hpp"
 #include "supertux/resources.hpp"
 #include "supertux/screen_fade.hpp"
+#include "netplay/net_game.hpp"
 #include "sprite/sprite.hpp"
 #include "supertux/sector.hpp"
 #include "util/log.hpp"
@@ -291,6 +294,8 @@ ScreenManager::draw(Compositor& compositor, FPS_Stats& fps_statistics)
     m_screen_fade->draw(context);
   }
 
+  netplay::NetGame::get().draw_overlay(context);
+
   Console::current()->draw(context);
 
   if (g_config->mobile_controls)
@@ -531,6 +536,12 @@ ScreenManager::process_events()
 }
 
 bool
+ScreenManager::is_top_screen(const Screen* screen) const
+{
+  return !m_screen_stack.empty() && m_screen_stack.back().get() == screen;
+}
+
+bool
 ScreenManager::has_pending_fadeout() const
 {
   return m_screen_fade && !m_screen_fade->done();
@@ -675,7 +686,19 @@ void ScreenManager::loop_iter()
     steps = std::min<int>(steps, max_steps_per_frame);
   }
 
+  auto& net_game = netplay::NetGame::get();
+  net_game.pump();
+
   for (int i = 0; i < steps; ++i) {
+    // Netplay: a step may only run once every machine's inputs for it are
+    // in. Until then keep the window responsive and wait.
+    if (!net_game.can_step())
+    {
+      process_events();
+      elapsed_time = std::min(elapsed_time, seconds_per_step);
+      break;
+    }
+
     // Perform a logical game step; seconds_per_step is set to a fixed value
     // so that the game is deterministic.
     // In cases which don't affect regular gameplay, such as the
@@ -684,8 +707,10 @@ void ScreenManager::loop_iter()
     g_game_time += dtime;
     process_events();
     netplay::ReplaySystem::get().before_step();
+    net_game.before_step();
     update_gamelogic(dtime);
     netplay::ReplaySystem::get().after_step();
+    net_game.after_step();
     elapsed_time -= seconds_per_step;
   }
 

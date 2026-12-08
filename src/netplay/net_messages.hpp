@@ -1,0 +1,133 @@
+//  SuperTux - Netplay
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "netplay/net_protocol.hpp"
+
+namespace netplay {
+
+/** Whether a machine has the level the host picked. */
+enum class LevelStatus : uint8_t
+{
+  UNKNOWN = 0,   ///< Not checked yet (or no level picked)
+  OK = 1,        ///< Same file as the host's
+  MISSING = 2,   ///< No such file here
+  DIFFERENT = 3  ///< A file by that name, but not the same contents
+};
+
+std::string level_status_to_string(LevelStatus status);
+
+/** Why a game ended before its level did. */
+enum class GameEndReason : uint8_t
+{
+  ABORTED = 1,   ///< The host stopped the game
+  PEER_LEFT = 2, ///< Someone left or lost connection
+  DESYNC = 3     ///< The machines' game states diverged
+};
+
+std::string game_end_reason_to_string(GameEndReason reason);
+
+constexpr size_t MAX_LEVEL_PATH_LENGTH = 512;
+constexpr size_t MAX_LEVEL_TITLE_LENGTH = 128;
+constexpr size_t MAX_GAME_PLAYERS = 32;
+
+struct LobbyPeerState
+{
+  uint8_t id = 0;
+  bool ready = false;
+  LevelStatus level_status = LevelStatus::UNKNOWN;
+};
+
+struct LobbyStateMessage
+{
+  std::string level_path;  ///< PhysFS path, empty if none picked yet
+  std::string level_title;
+  uint32_t level_checksum = 0;
+  std::vector<LobbyPeerState> peers;
+};
+
+struct ReadyMessage
+{
+  bool ready = false;
+  LevelStatus level_status = LevelStatus::UNKNOWN;
+  uint32_t level_checksum = 0; ///< The level this answer is about
+};
+
+/** One machine's players in the game, in slot order. */
+struct GameSlot
+{
+  uint8_t peer_id = 0;
+  uint8_t local_players = 1;
+};
+
+struct StartMessage
+{
+  uint32_t seed = 0;
+  std::string level_path;
+  uint32_t level_checksum = 0;
+  uint8_t input_delay = 0;     ///< Frames between pressing a button and it taking effect
+  std::vector<GameSlot> slots; ///< Machines in player order
+};
+
+/** A machine's buttons for its own players, for one frame. */
+struct InputMessage
+{
+  uint32_t frame = 0;
+  std::vector<uint32_t> masks;
+};
+
+/** Everyone's buttons for one frame, in player order. */
+struct FrameMessage
+{
+  uint32_t frame = 0;
+  std::vector<uint32_t> masks;
+};
+
+struct HashMessage
+{
+  uint32_t frame = 0;
+  uint64_t hash = 0;
+};
+
+struct GameEndMessage
+{
+  GameEndReason reason = GameEndReason::ABORTED;
+  uint32_t frame = 0;
+  std::string detail;
+};
+
+std::vector<uint8_t> encode(const LobbyStateMessage& msg);
+std::vector<uint8_t> encode(const ReadyMessage& msg);
+std::vector<uint8_t> encode(const StartMessage& msg);
+std::vector<uint8_t> encode(const InputMessage& msg);
+std::vector<uint8_t> encode(const FrameMessage& msg);
+std::vector<uint8_t> encode(const HashMessage& msg);
+std::vector<uint8_t> encode(const GameEndMessage& msg);
+
+std::optional<LobbyStateMessage> decode_lobby_state(const uint8_t* data, size_t size);
+std::optional<ReadyMessage> decode_ready(const uint8_t* data, size_t size);
+std::optional<StartMessage> decode_start(const uint8_t* data, size_t size);
+std::optional<InputMessage> decode_input(const uint8_t* data, size_t size);
+std::optional<FrameMessage> decode_frame(const uint8_t* data, size_t size);
+std::optional<HashMessage> decode_hash(const uint8_t* data, size_t size);
+std::optional<GameEndMessage> decode_game_end(const uint8_t* data, size_t size);
+
+} // namespace netplay

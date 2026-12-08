@@ -1,0 +1,80 @@
+# Plays a real LAN game between two copies of SuperTux on this computer and
+# checks that they stay in sync.
+#
+# The host opens a lobby, picks the level and starts once the client is in
+# and ready. Bots press the buttons on both sides. Every 30 frames the client
+# sends a checksum of its game state and the host compares it with its own.
+#
+#   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1
+#   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1 -Frames 4000 -Clients 2
+
+param(
+  [string]$Exe = "",
+  [string]$Level = "levels/world1/23rd_airborne.stl",
+  [int]$Frames = 2000,
+  [int]$Clients = 1,
+  [int]$Port = 34760,
+  [int]$TimeoutSeconds = 180,
+  # Make client 1 report a wrong checksum from this frame on; the test then
+  # passes only if the host catches it.
+  [int]$FakeDesyncAt = 0
+)
+
+$ErrorActionPreference = "Stop"
+$root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+if (-not $Exe) { $Exe = Join-Path $root "build\Release\supertux2.exe" }
+$data = Join-Path $root "data"
+$work = Join-Path $root "build\netplay-test"
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+function Start-Copy([string]$name, [string[]]$extra, [string]$geometry) {
+  $result = Join-Path $work "lan-$name.result.txt"
+  Remove-Item $result -ErrorAction SilentlyContinue
+  $argList = @("--datadir", "`"$data`"", "--disable-sound", "--disable-music", "--window", "--geometry", $geometry,
+            "--netplay-port", $Port, "--netplay-name", $name, "--netplay-bot",
+            "--netplay-frames", $Frames, "--netplay-result", "`"$result`"") + $extra
+  Write-Host "> supertux2.exe $($argList -join ' ')"
+  $p = Start-Process -FilePath $Exe -ArgumentList $argList -PassThru -WorkingDirectory $work
+  return [pscustomobject]@{ Name = $name; Process = $p; Result = $result }
+}
+
+$machines = 1 + $Clients
+$copies = @()
+$copies += Start-Copy "Host" @("--netplay-host", "--netplay-level", $Level, "--netplay-start-when", $machines) "1024x600"
+Start-Sleep -Seconds 2
+for ($i = 1; $i -le $Clients; $i++) {
+  if ($FakeDesyncAt -gt 0 -and $i -eq 1) { $env:SUPERTUX_NETPLAY_FAKE_DESYNC = "$FakeDesyncAt" } else { Remove-Item Env:SUPERTUX_NETPLAY_FAKE_DESYNC -ErrorAction SilentlyContinue }
+  $copies += Start-Copy "Client$i" @("--netplay-join", "127.0.0.1", "--netplay-auto-ready") ("{0}x{1}" -f (800 + 200 * $i), (500 + 100 * $i))
+}
+
+Remove-Item Env:SUPERTUX_NETPLAY_FAKE_DESYNC -ErrorAction SilentlyContinue
+$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+foreach ($c in $copies) {
+  $left = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalSeconds)
+  if (-not $c.Process.WaitForExit($left * 1000)) {
+    Write-Host "   $($c.Name) did not finish in time; stopping it"
+    $c.Process.Kill()
+  }
+}
+
+Write-Host ""
+if ($FakeDesyncAt -gt 0) {
+  $hostText = if (Test-Path $copies[0].Result) { (Get-Content $copies[0].Result -Raw).Trim() } else { "NO RESULT" }
+  foreach ($c in $copies) { Write-Host ("{0,-8} {1}" -f $c.Name, $(if (Test-Path $c.Result) { (Get-Content $c.Result -Raw).Trim() } else { "NO RESULT" })) }
+  if ($hostText -match "^DESYNC") { Write-Host "PASSED: the host caught the desync."; exit 0 }
+  Write-Host "FAILED: the desync was not caught."; exit 1
+}
+$ok = $true
+foreach ($c in $copies) {
+  $text = if (Test-Path $c.Result) { (Get-Content $c.Result -Raw).Trim() } else { "NO RESULT" }
+  Write-Host ("{0,-8} {1}" -f $c.Name, $text)
+  $expected = if ($c.Name -eq "Host") { "^VERIFIED" } else { "^FINISHED" }
+  if ($text -notmatch $expected) { $ok = $false }
+}
+$hostText = if (Test-Path $copies[0].Result) { Get-Content $copies[0].Result -Raw } else { "" }
+if ($hostText -match "VERIFIED: \d+ frames, 0 checksums") { $ok = $false; Write-Host "No checksums were compared." }
+
+Write-Host ""
+if ($ok) { Write-Host "PASSED: the machines stayed in sync."; exit 0 }
+Write-Host "FAILED (game logs: $env:APPDATA\SuperTux\supertux2\console.err)"
+exit 1

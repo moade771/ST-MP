@@ -62,6 +62,13 @@ ByteWriter::u32(uint32_t v)
 }
 
 void
+ByteWriter::u64(uint64_t v)
+{
+  for (int i = 0; i < 8; ++i)
+    m_data.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+void
 ByteWriter::str(const std::string& s)
 {
   const size_t size = s.size() > 0xFFFF ? 0xFFFF : s.size();
@@ -117,6 +124,18 @@ ByteReader::u32()
   for (int i = 0; i < 4; ++i)
     v |= static_cast<uint32_t>(m_data[m_pos + static_cast<size_t>(i)]) << (8 * i);
   m_pos += 4;
+  return v;
+}
+
+uint64_t
+ByteReader::u64()
+{
+  if (!need(8))
+    return 0;
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i)
+    v |= static_cast<uint64_t>(m_data[m_pos + static_cast<size_t>(i)]) << (8 * i);
+  m_pos += 8;
   return v;
 }
 
@@ -238,9 +257,20 @@ peek_type(const uint8_t* data, size_t size)
   if (!data || size == 0)
     return std::nullopt;
   const uint8_t t = data[0];
-  if (t < static_cast<uint8_t>(MessageType::HELLO) || t > static_cast<uint8_t>(MessageType::CHAT))
+  const bool session_message = t >= static_cast<uint8_t>(MessageType::HELLO) &&
+                               t <= static_cast<uint8_t>(MessageType::CHAT);
+  const bool game_message = t >= static_cast<uint8_t>(MessageType::LOBBY_STATE) &&
+                            t <= static_cast<uint8_t>(MessageType::GAME_END);
+  if (!session_message && !game_message)
     return std::nullopt;
   return static_cast<MessageType>(t);
+}
+
+bool
+is_game_message(MessageType type)
+{
+  return static_cast<uint8_t>(type) >= static_cast<uint8_t>(MessageType::LOBBY_STATE) &&
+         static_cast<uint8_t>(type) <= static_cast<uint8_t>(MessageType::GAME_END);
 }
 
 std::optional<HelloMessage>

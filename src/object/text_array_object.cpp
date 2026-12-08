@@ -220,7 +220,7 @@ TextArrayObject::reset_automation()
 void
 TextArrayObject::handle_input_requests()
 {
-  const Controller& controller = InputManager::current()->get_controller();
+  const Controller& controller = InputManager::current()->get_player_controller();
 
   if (controller.pressed(Control::MENU_SELECT)) {
     m_is_auto = false;

@@ -56,6 +56,12 @@ CommandLineArguments::CommandLineArguments() :
   replay_bot(false),
   replay_max_steps(),
   netplay_selftest(false),
+  netplay_level(),
+  netplay_start_when(),
+  netplay_auto_ready(false),
+  netplay_bot(false),
+  netplay_frames(),
+  netplay_result(),
   netplay_host(false),
   netplay_join(),
   netplay_port(),
@@ -139,11 +145,17 @@ CommandLineArguments::print_help(const char* arg0) const
     << "  --replay-max-steps N         Stop recording after N game steps (66.7 steps = 1 second)" << "\n"
     << "\n"
     << "Network Play (test) Options:" << "\n"
-    << "  --netplay-host               Host a network session and show the network test screen" << "\n"
-    << "  --netplay-join ADDRESS       Join a network session at ADDRESS (IP or host name)" << "\n"
+    << "  --netplay-host               Host a LAN game and open its lobby" << "\n"
+    << "  --netplay-join ADDRESS       Join a LAN game at ADDRESS (IP or host name)" << "\n"
     << "  --netplay-port PORT          UDP port to host on or join (default 3474)" << "\n"
     << "  --netplay-name NAME          Your name in the session" << "\n"
     << "  --netplay-selftest           Test the network code on this machine and exit" << "\n"
+    << "  --netplay-level PATH         (Testing) Host: pick this level, e.g. levels/world1/intro.stl" << "\n"
+    << "  --netplay-start-when N       (Testing) Host: start once N computers are in and ready" << "\n"
+    << "  --netplay-auto-ready         (Testing) Join: mark ready as soon as the level is known" << "\n"
+    << "  --netplay-bot                (Testing) A bot plays instead of the keyboard" << "\n"
+    << "  --netplay-frames N           (Testing) End the game after N frames and quit" << "\n"
+    << "  --netplay-result FILE        (Testing) Write how the game went to FILE" << "\n"
     << "\n"
     << _("Directory Options:") << "\n"
     << _("  --datadir DIR                Set the directory for the game's data files") << "\n"
@@ -350,6 +362,37 @@ CommandLineArguments::parse_args(int argc, char** argv)
     else if (arg == "--netplay-selftest")
     {
       netplay_selftest = true;
+    }
+    else if (arg == "--netplay-level" || arg == "--netplay-result")
+    {
+      if (i + 1 >= argc)
+        throw std::runtime_error(arg + " needs an argument");
+      ++i;
+      if (arg == "--netplay-level")
+        netplay_level = std::string(argv[i]);
+      else
+        netplay_result = std::string(argv[i]);
+    }
+    else if (arg == "--netplay-start-when" || arg == "--netplay-frames")
+    {
+      if (i + 1 >= argc)
+        throw std::runtime_error(arg + " needs a number");
+      ++i;
+      const int value = std::stoi(argv[i]);
+      if (value < 1)
+        throw std::runtime_error(arg + " must be at least 1");
+      if (arg == "--netplay-start-when")
+        netplay_start_when = value;
+      else
+        netplay_frames = value;
+    }
+    else if (arg == "--netplay-auto-ready")
+    {
+      netplay_auto_ready = true;
+    }
+    else if (arg == "--netplay-bot")
+    {
+      netplay_bot = true;
     }
     else if (arg == "--netplay-host")
     {

@@ -57,6 +57,19 @@ public:
   const Controller& get_controller(int player_id = 0) const;
   Controller& get_controller(int player_id = 0);
 
+  /** The controller a game Player (or other in-game object acting for a
+      player) reads. Normally the same as get_controller(); during a netplay
+      game it is the controller fed with that player's agreed inputs, so
+      every machine simulates the same thing. Menus and device input keep
+      using get_controller(). */
+  const Controller& get_player_controller(int player_id = 0) const;
+
+  /** Netplay: route get_player_controller() to these (empty to stop). */
+  void set_player_controllers(std::vector<Controller*> controllers);
+
+  /** Netplay: adds or removes users to reach count, ignoring the player limit. */
+  void force_num_users(int count);
+
   inline int get_num_users() const { return static_cast<int>(m_controllers.size()); }
   bool can_add_user() const;
   void push_user();
@@ -68,6 +81,7 @@ public:
 
 private:
   std::vector<std::unique_ptr<Controller>> m_controllers;
+  std::vector<Controller*> m_player_controllers;
 
 public:
   bool& m_use_game_controller;

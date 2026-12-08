@@ -18,6 +18,7 @@
 
 #include "audio/sound_manager.hpp"
 #include "editor/editor.hpp"
+#include "netplay/net_menus.hpp"
 #include "gui/dialog.hpp"
 #include "gui/menu_item.hpp"
 #include "gui/menu_manager.hpp"
@@ -53,6 +54,7 @@ MainMenu::MainMenu()
 {
   add_entry(MNID_WORLDSET_STORY, _("Start Game"));
   add_entry(MNID_WORLDSET_CONTRIB, _("Contrib Levels"));
+  add_entry(MNID_LAN_MULTIPLAYER, _("LAN Multiplayer"));
   // TODO: Manage to build OpenSSL for Emscripten so we can build CURL so we can
   //       build the add-ons so we can re-enable them.
   //       Also see src/addon/downloader.*pp
@@ -121,6 +123,10 @@ MainMenu::menu_action(MenuItem& item)
     case MNID_WORLDSET_CONTRIB:
 	    MenuManager::instance().push_menu(MenuStorage::CONTRIB_MENU);
 	    break;
+
+    case MNID_LAN_MULTIPLAYER:
+      MenuManager::instance().push_menu(std::make_unique<netplay::NetMenu>());
+      break;
 
     case MNID_CREDITS:
     {

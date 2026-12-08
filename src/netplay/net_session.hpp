@@ -66,12 +66,14 @@ public:
       PEER_LEFT,    ///< Someone left (peer_id, text = name)
       CHAT,         ///< Chat line (peer_id = sender, text = message)
       REJECTED,     ///< Client: the host refused us (text = reason)
-      DISCONNECTED  ///< Client: lost the host (text = reason)
+      DISCONNECTED, ///< Client: lost the host (text = reason)
+      MESSAGE       ///< A lobby/game message (peer_id = sender, data = packet)
     };
 
     Type type;
     uint8_t peer_id = 0;
     std::string text;
+    std::vector<uint8_t> data;
   };
 
 public:
@@ -95,6 +97,18 @@ public:
 
   /** Sends a chat line to everyone (it comes back to us as a CHAT event too). */
   void send_chat(const std::string& text);
+
+  /** Client: sends a lobby/game message to the host. */
+  void send_to_host(Channel channel, const std::vector<uint8_t>& data);
+
+  /** Host: sends a lobby/game message to one client. */
+  void send_to(uint8_t peer_id, Channel channel, const std::vector<uint8_t>& data);
+
+  /** Host: sends a lobby/game message to every client. */
+  void broadcast(Channel channel, const std::vector<uint8_t>& data);
+
+  /** Host: whether new machines may join (false while a game is played). */
+  void set_accepting_joins(bool accepting);
 
   /** Leaves the session, telling the others. */
   void close();

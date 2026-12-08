@@ -37,7 +37,7 @@ namespace netplay {
 constexpr uint16_t DEFAULT_PORT = 3474;
 
 /** Bump whenever the message format changes. Peers must match exactly. */
-constexpr uint32_t PROTOCOL_VERSION = 1;
+constexpr uint32_t PROTOCOL_VERSION = 2;
 
 /** Identifies a SuperTux netplay HELLO, to reject stray traffic. */
 constexpr uint32_t PROTOCOL_MAGIC = 0x504E5453; // "STNP"
@@ -67,8 +67,21 @@ enum class MessageType : uint8_t
   REJECT = 3,        ///< host -> client: you are not in, and why
   PEER_JOINED = 4,   ///< host -> clients: someone joined
   PEER_LEFT = 5,     ///< host -> clients: someone left
-  CHAT = 6           ///< any -> host -> everyone
+  CHAT = 6,          ///< any -> host -> everyone
+
+  // Lobby and game messages (net_messages.hpp). NetSession passes these
+  // through untouched as MESSAGE events.
+  LOBBY_STATE = 16,  ///< host -> clients: chosen level, who is ready
+  READY = 17,        ///< client -> host: ready or not, and whether we have the level
+  START = 18,        ///< host -> clients: start the game (seed, level, player slots)
+  INPUT = 19,        ///< client -> host: our players' buttons for a future frame
+  FRAME = 20,        ///< host -> clients: everyone's buttons for one frame
+  HASH = 21,         ///< client -> host: state checksum after a frame
+  GAME_END = 22      ///< host -> clients: the game ended early (and why)
 };
+
+/** True for the lobby and game messages that NetSession passes through. */
+bool is_game_message(MessageType type);
 
 enum class RejectReason : uint8_t
 {
@@ -76,7 +89,7 @@ enum class RejectReason : uint8_t
   VERSION_MISMATCH = 2,  ///< Different game build (would desync)
   SESSION_FULL = 3,
   BAD_HELLO = 4,         ///< Malformed or not a SuperTux client
-  GAME_IN_PROGRESS = 5   ///< Reserved for Phase 3
+  GAME_IN_PROGRESS = 5   ///< A game is being played; join once it is back in the lobby
 };
 
 std::string reject_reason_to_string(RejectReason reason);
@@ -99,6 +112,7 @@ public:
   void u8(uint8_t v);
   void u16(uint16_t v);
   void u32(uint32_t v);
+  void u64(uint64_t v);
   void str(const std::string& s);
 
   inline const std::vector<uint8_t>& data() const { return m_data; }
@@ -116,6 +130,7 @@ public:
   uint8_t u8();
   uint16_t u16();
   uint32_t u32();
+  uint64_t u64();
   std::string str(size_t max_length);
 
   inline bool ok() const { return m_ok; }

@@ -90,9 +90,16 @@ public:
 
   /** Run the netplay self-test and exit. */
   bool netplay_selftest;
-  /** Host a netplay session (network test screen). */
+  // Automated LAN game (for tests): see NetGame::Automation.
+  std::optional<std::string> netplay_level;
+  std::optional<int> netplay_start_when;
+  bool netplay_auto_ready;
+  bool netplay_bot;
+  std::optional<int> netplay_frames;
+  std::optional<std::string> netplay_result;
+  /** Host a netplay session (opens the lobby). */
   bool netplay_host;
-  /** Join a netplay session at this address (network test screen). */
+  /** Join a netplay session at this address (opens the lobby). */
   std::optional<std::string> netplay_join;
   std::optional<int> netplay_port;
   std::optional<std::string> netplay_name;

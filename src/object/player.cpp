@@ -162,7 +162,7 @@ Player::Player(PlayerStatus& player_status, const std::string& name_, int player
   m_id(player_id),
   m_target(nullptr),
   m_deactivated(false),
-  m_controller(&InputManager::current()->get_controller(player_id)),
+  m_controller(&InputManager::current()->get_player_controller(player_id)),
   m_scripting_controller(new CodeController()),
   m_player_status(player_status),
   m_duck(false),
@@ -284,7 +284,7 @@ void
 Player::set_id(int id)
 {
   m_id = id;
-  m_controller = &(InputManager::current()->get_controller(id));
+  m_controller = &(InputManager::current()->get_player_controller(id));
 }
 
 void

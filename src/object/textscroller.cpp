@@ -46,7 +46,7 @@ const float SCROLL_JUMP = 60;
 
 TextScroller::TextScroller(const ReaderMapping& mapping) :
   LayerObject(mapping),
-  controller(&InputManager::current()->get_controller()),
+  controller(&InputManager::current()->get_player_controller()),
   m_filename(),
   m_finish_script(),
   m_lines(),
@@ -99,7 +99,7 @@ TextScroller::TextScroller(const ReaderMapping& mapping) :
 }
 
 TextScroller::TextScroller(const ReaderObject& root) :
-  controller(&InputManager::current()->get_controller()),
+  controller(&InputManager::current()->get_player_controller()),
   m_filename(),
   m_finish_script(),
   m_lines(),

@@ -48,9 +48,11 @@ namespace {
 /** A joiner has this long to send a valid HELLO before being dropped. */
 constexpr auto HELLO_TIMEOUT = std::chrono::seconds(5);
 
-/** In a session: how long a silent machine is kept before it counts as gone (ms). */
-constexpr enet_uint32 SESSION_TIMEOUT_MIN_MS = 5000;
-constexpr enet_uint32 SESSION_TIMEOUT_MAX_MS = 10000;
+/** In a session: how long a silent machine is kept before it counts as gone (ms).
+    Loading a level can take several seconds without servicing the network
+    (5.5 s for a first load measured here), so this must be well above that. */
+constexpr enet_uint32 SESSION_TIMEOUT_MIN_MS = 20000;
+constexpr enet_uint32 SESSION_TIMEOUT_MAX_MS = 40000;
 
 int s_enet_users = 0;
 
@@ -133,6 +135,7 @@ struct NetSession::Impl
   std::vector<Event> events;
 
   int max_machines = MAX_MACHINES;
+  bool accepting_joins = true;
   int service_errors = 0;
   std::optional<uint32_t> protocol_override;
   std::optional<std::string> game_version_override;
@@ -241,6 +244,11 @@ struct NetSession::Impl
              "host runs " + game_version() + ", you run " + hello->game_version);
       return;
     }
+    if (!accepting_joins)
+    {
+      reject(remote, RejectReason::GAME_IN_PROGRESS, "");
+      return;
+    }
     if (1 + greeted_count() >= max_machines)
     {
       reject(remote, RejectReason::SESSION_FULL,
@@ -297,7 +305,12 @@ struct NetSession::Impl
         events.push_back({ Event::Type::CHAT, relay.from, relay.text });
       }
     }
-    // Other client->host messages arrive in later phases.
+    else if (type && is_game_message(*type))
+    {
+      Event event{ Event::Type::MESSAGE, remote->info.id, {} };
+      event.data.assign(data, data + size);
+      events.push_back(std::move(event));
+    }
   }
 
   void host_on_disconnect(ENetPeer* peer)
@@ -337,6 +350,17 @@ struct NetSession::Impl
     const auto type = peek_type(data, size);
     if (!type)
       return;
+
+    if (is_game_message(*type))
+    {
+      if (state == State::CONNECTED)
+      {
+        Event event{ Event::Type::MESSAGE, HOST_PEER_ID, {} };
+        event.data.assign(data, data + size);
+        events.push_back(std::move(event));
+      }
+      return;
+    }
 
     switch (*type)
     {
@@ -650,6 +674,39 @@ NetSession::send_chat(const std::string& text)
 }
 
 void
+NetSession::send_to_host(Channel channel, const std::vector<uint8_t>& data)
+{
+  Impl& d = *m_impl;
+  if (d.role == Role::CLIENT && d.state == State::CONNECTED && d.server)
+    send_packet(d.server, channel, data);
+}
+
+void
+NetSession::send_to(uint8_t peer_id, Channel channel, const std::vector<uint8_t>& data)
+{
+  Impl& d = *m_impl;
+  if (d.role != Role::HOST)
+    return;
+  for (auto& r : d.remotes)
+    if (r.greeted && r.info.id == peer_id)
+      send_packet(r.peer, channel, data);
+}
+
+void
+NetSession::broadcast(Channel channel, const std::vector<uint8_t>& data)
+{
+  Impl& d = *m_impl;
+  if (d.role == Role::HOST)
+    d.broadcast(channel, data);
+}
+
+void
+NetSession::set_accepting_joins(bool accepting)
+{
+  m_impl->accepting_joins = accepting;
+}
+
+void
 NetSession::close()
 {
   Impl& d = *m_impl;
@@ -747,6 +804,10 @@ bool NetSession::join(const std::string&, uint16_t, const std::string&, int) { r
 void NetSession::poll(int) {}
 std::vector<NetSession::Event> NetSession::take_events() { return {}; }
 void NetSession::send_chat(const std::string&) {}
+void NetSession::send_to_host(Channel, const std::vector<uint8_t>&) {}
+void NetSession::send_to(uint8_t, Channel, const std::vector<uint8_t>&) {}
+void NetSession::broadcast(Channel, const std::vector<uint8_t>&) {}
+void NetSession::set_accepting_joins(bool) {}
 void NetSession::close() {}
 NetSession::Role NetSession::get_role() const { return Role::NONE; }
 NetSession::State NetSession::get_state() const { return State::FAILED; }

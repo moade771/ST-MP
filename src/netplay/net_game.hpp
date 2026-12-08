@@ -1,0 +1,226 @@
+//  SuperTux - Netplay
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "netplay/net_messages.hpp"
+#include "netplay/net_session.hpp"
+
+class Controller;
+class DrawingContext;
+class GameSession;
+class Savegame;
+
+namespace netplay {
+
+/**
+ * A LAN game, from the lobby to playing a level together.
+ *
+ * Lobby: the host picks a level; everyone checks they have the same file;
+ * clients mark themselves ready; the host starts.
+ *
+ * Game (lockstep): every machine runs the same simulation from the same
+ * seed. Each step, a machine samples its own players' buttons and sends
+ * them for a frame a few steps ahead (the input delay). The host gathers
+ * every machine's buttons for a frame and sends the full set to everyone.
+ * A machine only simulates a frame once it has that full set, so all
+ * machines see identical inputs and stay identical. Every so often clients
+ * send a checksum of their state; the host compares it with its own.
+ *
+ * The screen manager calls pump() every loop, and can_step(), before_step()
+ * and after_step() around each game step.
+ */
+class NetGame final
+{
+public:
+  enum class Phase
+  {
+    NONE,     ///< No session
+    LOBBY,    ///< In a session, choosing a level / getting ready (or connecting)
+    STARTING, ///< Level loaded, waiting for its screen to come up
+    PLAYING,  ///< Lockstep game running
+    ENDING    ///< Game over, waiting to be back in the lobby
+  };
+
+  struct LobbyPeer
+  {
+    PeerInfo info;
+    uint32_t ping_ms = 0;
+    bool is_self = false;
+    bool ready = false;
+    LevelStatus level_status = LevelStatus::UNKNOWN;
+  };
+
+  /** For automated tests: play without anyone at the keyboard. */
+  struct Automation
+  {
+    std::string level;              ///< Host: pick this level
+    int start_when_machines = 0;    ///< Host: start once this many machines are in and ready
+    bool auto_ready = false;        ///< Client: mark ready as soon as we have the level
+    bool bot = false;               ///< Play with a simple bot instead of the keyboard
+    uint32_t max_frames = 0;        ///< Stop the game after this many frames and quit
+    std::string result_file;        ///< Where to write the outcome
+  };
+
+  /** Steps between pressing a button and it taking effect (~45 ms). */
+  static constexpr uint8_t INPUT_DELAY = 3;
+  /** Clients send a checksum every this many frames. */
+  static constexpr uint32_t HASH_INTERVAL = 30;
+
+public:
+  static NetGame& get();
+
+  /** Host a session on this machine. Local co-op players come along. */
+  bool host(uint16_t port, const std::string& name);
+  /** Join a host. The result arrives later (see get_phase(), get_status_text()). */
+  bool join(const std::string& address, uint16_t port, const std::string& name);
+  /** Leave the session (and any game in progress). */
+  void leave();
+
+  Phase get_phase() const { return m_phase; }
+  bool in_session() const { return m_phase != Phase::NONE; }
+  bool in_game() const { return m_phase == Phase::STARTING || m_phase == Phase::PLAYING; }
+  bool is_host() const;
+  bool is_connected() const;
+  NetSession* get_session() { return m_session.get(); }
+  const NetSession* get_session() const { return m_session.get(); }
+
+  /** One line about the connection: "Connecting...", "Hosting on port 3474", errors. */
+  std::string get_status_text() const;
+
+  // ---- Lobby
+  std::vector<LobbyPeer> get_lobby_peers() const;
+  /** Host: pick the level everyone will play (a PhysFS path). */
+  void select_level(const std::string& path);
+  const std::string& get_level_path() const { return m_level_path; }
+  const std::string& get_level_title() const { return m_level_title; }
+  /** Client: mark ourselves ready (only works once we have the level). */
+  void set_ready(bool ready);
+  bool is_ready() const { return m_ready; }
+  /** Host: whether the game can start; if not, why. */
+  bool can_start(std::string* why = nullptr) const;
+  /** Host: start the game for everyone. */
+  bool start_game();
+  void send_chat(const std::string& text);
+  const std::deque<std::string>& get_log() const { return m_log; }
+  /** Changes whenever something shown in the lobby changes. */
+  uint32_t get_revision() const { return m_revision; }
+
+  // ---- Game
+  /** In-game menu: leave this game (host: back to the lobby for all). */
+  void leave_game();
+  /** Called by the lobby screen when it comes back on top after a game. */
+  void on_back_in_lobby();
+  /** Draws "waiting for..." and similar over the game. */
+  void draw_overlay(DrawingContext& context) const;
+
+  // ---- Screen manager hooks
+  void pump();
+  bool can_step();
+  void before_step();
+  void after_step();
+
+  void set_automation(const Automation& automation) { m_automation = automation; }
+  const Automation& get_automation() const { return m_automation; }
+
+private:
+  NetGame();
+
+  void reset_lobby();
+  void add_log(const std::string& line);
+  std::string peer_name(uint8_t id) const;
+  void touch() { ++m_revision; }
+
+  void handle_event(const NetSession::Event& event);
+  void handle_message(uint8_t from, const std::vector<uint8_t>& data);
+
+  // Lobby internals
+  void host_broadcast_lobby();
+  void client_answer_level();
+  LevelStatus check_level(const std::string& path, uint32_t checksum) const;
+
+  // Game internals
+  void begin_game(const StartMessage& start);
+  void end_game(const std::string& notice);
+  void restore_after_game();
+  uint32_t sample_local_mask(int local_index);
+  uint32_t bot_mask(int local_index);
+  void host_add_input(uint8_t peer_id, uint32_t frame, const std::vector<uint32_t>& masks);
+  void host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash);
+  void on_desync(uint32_t frame, const std::string& who);
+  void run_automation();
+  void write_result(const std::string& text);
+
+private:
+  std::unique_ptr<NetSession> m_session;
+  Phase m_phase;
+  std::deque<std::string> m_log;
+  std::string m_notice;     ///< Shown in the lobby (e.g. why the last game ended)
+  uint32_t m_revision;
+
+  // Lobby state (the host's copy is the truth, clients mirror it)
+  std::string m_level_path;
+  std::string m_level_title;
+  uint32_t m_level_checksum;
+  std::map<uint8_t, LobbyPeerState> m_lobby; ///< By peer id
+  bool m_ready;                              ///< Client: our ready flag
+  LevelStatus m_local_level_status;
+
+  // Game state
+  std::vector<GameSlot> m_slots;
+  int m_total_players;
+  int m_local_base;          ///< Our first player's slot
+  int m_local_count;
+  uint8_t m_input_delay;
+  uint32_t m_frame;          ///< Next frame to simulate
+  std::map<uint32_t, std::vector<uint32_t>> m_frames;     ///< Full inputs, by frame
+  std::map<uint32_t, std::map<uint8_t, std::vector<uint32_t>>> m_pending_inputs; ///< Host
+  std::map<uint32_t, uint64_t> m_hashes;                  ///< Ours, by frame
+  std::map<uint32_t, std::map<uint8_t, uint64_t>> m_peer_hashes; ///< Host: clients' early arrivals
+  uint32_t m_hashes_compared;
+  std::vector<std::unique_ptr<Controller>> m_controllers;
+  std::unique_ptr<Savegame> m_savegame;
+  GameSession* m_game_session; ///< Owned by the screen manager
+  float m_saved_game_time;
+  int m_saved_num_users;
+  bool m_stalled;
+  std::chrono::steady_clock::time_point m_stall_start;
+  bool m_game_was_ended;     ///< end_game() ran (vs. the level simply finishing)
+
+  // Bot
+  std::mt19937 m_bot_rng;
+  std::vector<uint32_t> m_bot_held;
+  std::vector<int> m_bot_timer;
+
+  Automation m_automation;
+  std::chrono::steady_clock::time_point m_automation_done_at;
+  bool m_automation_finishing;
+  bool m_result_written;     ///< Only the first outcome of a game is reported
+
+private:
+  NetGame(const NetGame&) = delete;
+  NetGame& operator=(const NetGame&) = delete;
+};
+
+} // namespace netplay

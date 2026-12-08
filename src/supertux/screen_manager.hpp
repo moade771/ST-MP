@@ -52,6 +52,10 @@ public:
   inline void set_speed(float speed) { m_speed = speed; }
   inline float get_speed() const { return m_speed; }
   bool has_pending_fadeout() const;
+  /** Whether screen is the one being shown (the top of the stack). */
+  bool is_top_screen(const Screen* screen) const;
+  /** Whether screen pushes/pops are waiting to happen. */
+  inline bool has_pending_actions() const { return !m_actions.empty(); }
 
   void on_window_resize();
 
