@@ -691,7 +691,19 @@ Main::launch_game(const CommandLineArguments& args)
         dir = dir.replace(position, fileProtocol.length(), "");
       }
       log_debug << "Adding dir: " << dir << std::endl;
+#ifdef WIN32
+      // PhysFS refuses ':' in its own paths, so "C:/levels/x.stl" can't be
+      // opened under its real name. Mount the folder as "C/levels/" instead.
+      std::string mount_point = dir;
+      if (mount_point.size() >= 2 && mount_point[1] == ':')
+      {
+        mount_point.erase(1, 1);
+        start_level.erase(1, 1);
+      }
+      PHYSFS_mount(dir.c_str(), mount_point.c_str(), true);
+#else
       PHYSFS_mount(dir.c_str(), dir.c_str(), true);
+#endif
 
       if (args.resave && *args.resave)
       {

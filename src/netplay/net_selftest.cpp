@@ -269,6 +269,7 @@ test_sessions(Report& r)
   r.check(nobody.session.get_state() == NetSession::State::FAILED &&
           nobody.session.get_error().find("reach") != std::string::npos,
           "joining a port nobody hosts on fails with a clear error");
+  r.note("state " + std::to_string(static_cast<int>(nobody.session.get_state())) + ": " + nobody.session.get_error());
 
   r.section("Host leaving");
   host.session.close();

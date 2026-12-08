@@ -41,6 +41,7 @@
 #include "supertux/menu/menu_storage.hpp"
 #include "supertux/resources.hpp"
 #include "supertux/screen_fade.hpp"
+#include "sprite/sprite.hpp"
 #include "supertux/sector.hpp"
 #include "util/log.hpp"
 #include "video/compositor.hpp"
@@ -697,7 +698,11 @@ void ScreenManager::loop_iter()
       || always_draw) && m_actions.empty() || m_screen_fade) {
     // Draw a frame
     Compositor compositor(m_video_system, g_config->frame_prediction ? time_offset : 0.0f);
-    draw(compositor, *m_fps_statistics);
+    {
+      // Drawing must not move sprite animations on (see Sprite::update).
+      Sprite::DrawingScope drawing_scope;
+      draw(compositor, *m_fps_statistics);
+    }
     m_fps_statistics->report_frame();
   }
 

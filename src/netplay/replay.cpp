@@ -15,7 +15,10 @@
 
 #include "netplay/replay.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 
@@ -375,6 +378,26 @@ ReplaySystem::after_step()
 
   const GameSession* session = hashable_session();
   const uint64_t hash = session ? compute_state_hash(*session) : 0;
+
+  // Debug aid: SUPERTUX_REPLAY_DUMP=FROM-TO writes the state of those steps,
+  // so two runs can be diffed step by step before a desync.
+  static const std::pair<uint64_t, uint64_t> dump_range = [] {
+    std::pair<uint64_t, uint64_t> range(1, 0);
+    if (const char* env = std::getenv("SUPERTUX_REPLAY_DUMP"))
+    {
+      unsigned long long from = 0, to = 0;
+      if (std::sscanf(env, "%llu-%llu", &from, &to) == 2)
+        range = { from, to };
+    }
+    return range;
+  }();
+  if (session && m_step >= dump_range.first && m_step <= dump_range.second)
+  {
+    const char* tag = std::getenv("SUPERTUX_REPLAY_DUMP_TAG");
+    std::ofstream dump(m_path + "." + (tag ? tag : "run") + ".step" + std::to_string(m_step) + ".txt",
+                       std::ios::trunc);
+    dump << "hash " << std::hex << hash << std::dec << "\n" << describe_state(*session);
+  }
 
   if (m_mode == Mode::RECORD)
   {

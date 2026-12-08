@@ -18,6 +18,7 @@
 #include "control/controller.hpp"
 #include "netplay/net_session.hpp"
 #include "supertux/resources.hpp"
+#include "supertux/screen_fade.hpp"
 #include "supertux/screen_manager.hpp"
 #include "video/compositor.hpp"
 #include "video/color.hpp"

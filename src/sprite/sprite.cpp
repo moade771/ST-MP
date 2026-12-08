@@ -16,13 +16,17 @@
 
 #include "sprite/sprite.hpp"
 
+#include <algorithm>
 #include <assert.h>
+#include <cmath>
 
 #include "editor/editor.hpp"
 #include "supertux/direction.hpp"
 #include "supertux/globals.hpp"
 #include "util/log.hpp"
 #include "video/surface.hpp"
+
+int Sprite::s_drawing = 0;
 
 Sprite::Sprite(SpriteData& newdata) :
   m_data(newdata),
@@ -64,6 +68,7 @@ Sprite::~Sprite()
 SpritePtr
 Sprite::clone() const
 {
+  update();
   return SpritePtr(new Sprite(*this));
 }
 
@@ -96,6 +101,9 @@ Sprite::set_action(const std::string& name, int loops)
 {
   if (m_action && m_action->name == name)
     return;
+
+  // Finish the old action's animation up to now before switching.
+  update();
 
   const SpriteData::Action* newaction = m_data.get_action(name);
   if (!newaction) {
@@ -133,11 +141,12 @@ Sprite::set_action(const std::string& name, int loops)
 bool
 Sprite::animation_done() const
 {
+  update();
   return m_animation_loops == 0;
 }
 
 void
-Sprite::update()
+Sprite::update() const
 {
   if (Editor::is_active() && !g_config->editor_render_animations)
   {
@@ -145,30 +154,62 @@ Sprite::update()
     return;
   }
 
-  float frame_inc = m_last_ticks > 0.f ? m_action->fps * (g_game_time - m_last_ticks) : 0.f;
+  if (s_drawing > 0)
+    return;
+
+  const float dt = m_last_ticks > 0.f ? g_game_time - m_last_ticks : 0.f;
   m_last_ticks = g_game_time;
-
-  if (m_is_paused) return;
-
-  m_frame += frame_inc;
-
-  while (m_frame >= 1.0f) {
-    m_frame -= 1.0f;
-    m_frameidx++;
-  }
-
-  while (m_frameidx >= get_frames() && !animation_done()) {
-    // Loop animation.
-    m_frameidx -= get_frames() - (m_action->loop_frame - 1);
-    m_animation_loops--;
-  }
-
-  if (animation_done()) {
-    m_frame = 0;
-    m_frameidx = get_frames() - 1;
-  }
+  advance(dt, m_frame, m_frameidx, m_animation_loops);
 
   assert(m_frameidx < get_frames());
+}
+
+void
+Sprite::advance(float dt, float& frame, int& frameidx, int& loops) const
+{
+  if (m_is_paused) return;
+
+  frame += m_action->fps * dt;
+
+  // Whole frames elapsed. Subtracting the integer part is exact for any
+  // value below 2^24, the same result as subtracting 1 at a time.
+  if (frame >= 1.0f) {
+    const float whole = std::floor(frame);
+    frame -= whole;
+    frameidx += static_cast<int>(whole);
+  }
+
+  // Loop the animation: jump back by whole loop lengths at once rather than
+  // one loop at a time, so a sprite left alone for long stays cheap.
+  const int frames = get_frames();
+  const int loop_length = frames - (m_action->loop_frame - 1);
+  if (frameidx >= frames && loops != 0 && loop_length > 0) {
+    int wraps = (frameidx - frames) / loop_length + 1;
+    if (loops > 0)
+      wraps = std::min(wraps, loops);
+    frameidx -= wraps * loop_length;
+    if (loops > 0)
+      loops -= wraps;
+  }
+
+  if (loops == 0) {
+    frame = 0;
+    frameidx = frames - 1;
+  }
+}
+
+int
+Sprite::display_frame() const
+{
+  if (Editor::is_active() && !g_config->editor_render_animations)
+    return 0;
+
+  float frame = m_frame;
+  int frameidx = m_frameidx;
+  int loops = m_animation_loops;
+  if (m_last_ticks > 0.f)
+    advance(g_game_time - m_last_ticks, frame, frameidx, loops);
+  return std::clamp(frameidx, 0, get_frames() - 1);
 }
 
 void
@@ -176,7 +217,7 @@ Sprite::draw(Canvas& canvas, const Vector& pos, int layer,
              Flip flip)
 {
   assert(m_action);
-  update();
+  const int frameidx = display_frame();
 
   DrawingContext& context = canvas.get_context();
   context.push_transform();
@@ -184,8 +225,8 @@ Sprite::draw(Canvas& canvas, const Vector& pos, int layer,
   context.set_flip(context.get_flip() ^ flip);
   context.set_alpha(context.get_alpha() * m_alpha);
 
-  canvas.draw_surface(m_action->surfaces[m_frameidx],
-                    pos - Vector(m_action->x_offset, flip == NO_FLIP ? m_action->y_offset : (static_cast<float>(m_action->surfaces[m_frameidx]->get_height()) - m_action->y_offset - m_action->hitbox_h)),
+  canvas.draw_surface(m_action->surfaces[frameidx],
+                    pos - Vector(m_action->x_offset, flip == NO_FLIP ? m_action->y_offset : (static_cast<float>(m_action->surfaces[frameidx]->get_height()) - m_action->y_offset - m_action->hitbox_h)),
                     m_angle,
                     m_color,
                     m_blend,
@@ -199,7 +240,7 @@ Sprite::draw_scaled(Canvas& canvas, const Rectf& dest_rect, int layer,
                     Flip flip)
 {
   assert(m_action);
-  update();
+  const int frameidx = display_frame();
 
   DrawingContext& context = canvas.get_context();
   context.push_transform();
@@ -212,7 +253,7 @@ Sprite::draw_scaled(Canvas& canvas, const Rectf& dest_rect, int layer,
   style.set_alpha(m_color.alpha);
   style.set_blend(m_blend);
 
-  canvas.draw_surface_scaled(m_action->surfaces[m_frameidx], dest_rect, layer, style);
+  canvas.draw_surface_scaled(m_action->surfaces[frameidx], dest_rect, layer, style);
 
   context.pop_transform();
 }
@@ -220,6 +261,7 @@ Sprite::draw_scaled(Canvas& canvas, const Rectf& dest_rect, int layer,
 int
 Sprite::get_width() const
 {
+  update();
   assert(m_frameidx < get_frames());
   return static_cast<int>(m_action->surfaces[m_frameidx]->get_width());
 }
@@ -227,6 +269,7 @@ Sprite::get_width() const
 int
 Sprite::get_height() const
 {
+  update();
   assert(m_frameidx < get_frames());
   return static_cast<int>(m_action->surfaces[m_frameidx]->get_height());
 }

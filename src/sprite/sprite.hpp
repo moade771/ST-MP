@@ -59,18 +59,34 @@ public:
    */
   void set_action(const Direction& dir, int loops = -1);
 
+  // Animation state is advanced to the current game time whenever game code
+  // reads or changes it, never by drawing, so it is the same on every machine
+  // however often frames are drawn (needed for netplay lockstep and replays).
+
+  /** While one exists, game-code reads see the animation as of the last
+      game step and do not advance it. Held by the screen manager while it
+      draws, since draw code also reads frames and sizes. */
+  class DrawingScope final
+  {
+  public:
+    DrawingScope() { ++s_drawing; }
+    ~DrawingScope() { --s_drawing; }
+    DrawingScope(const DrawingScope&) = delete;
+    DrawingScope& operator=(const DrawingScope&) = delete;
+  };
+
   /** Set number of animation cycles until animation stops */
-  inline void set_animation_loops(int loops = -1) { m_animation_loops = loops; }
+  inline void set_animation_loops(int loops = -1) { update(); m_animation_loops = loops; }
 
-  inline void set_frame_progress(float frame_progress) { m_frame = frame_progress; }
+  inline void set_frame_progress(float frame_progress) { update(); m_frame = frame_progress; }
 
-  inline void set_frame(int frame) { m_frameidx = frame; }
+  inline void set_frame(int frame) { update(); m_frameidx = frame; }
 
   /* Stop animation */
-  void stop_animation() { m_animation_loops = 0; }
+  void stop_animation() { update(); m_animation_loops = 0; }
 
-  void pause_animation() { m_is_paused = true; }
-  void resume_animation() { m_is_paused = false; }
+  void pause_animation() { update(); m_is_paused = true; }
+  void resume_animation() { update(); m_is_paused = false; }
 
   /** Check if animation is stopped or not */
   bool animation_done() const;
@@ -79,10 +95,10 @@ public:
   inline int get_frames() const { return static_cast<int>(m_action->surfaces.size()); }
 
   /** Get currently drawn frame */
-  inline int get_current_frame() const { return m_frameidx; }
+  inline int get_current_frame() const { update(); return m_frameidx; }
 
   /** Get current frame progress */
-  inline float get_current_frame_progress() const { return m_frame; }
+  inline float get_current_frame_progress() const { update(); return m_frame; }
 
   /** Get current action name */
   inline const std::string& get_action() const { return m_action->name; }
@@ -127,16 +143,23 @@ public:
   inline bool load_successful() const { return m_data.m_load_successful; }
 
 private:
-  void update();
+  /** Advances the animation state to g_game_time. */
+  void update() const;
+  /** Runs the animation forward by dt seconds on the given state. */
+  void advance(float dt, float& frame, int& frameidx, int& loops) const;
+  /** The frame to show now, computed without changing the animation state. */
+  int display_frame() const;
+
+  static int s_drawing;
 
   SpriteData& m_data;
 
   // between 0 and 1
-  float m_frame;
+  mutable float m_frame;
   // between 0 and get_frames()
-  int m_frameidx;
-  int m_animation_loops;
-  float m_last_ticks;
+  mutable int m_frameidx;
+  mutable int m_animation_loops;
+  mutable float m_last_ticks;
   float m_angle;
   float m_alpha;
   Color m_color;

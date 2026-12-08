@@ -27,6 +27,9 @@
 #    endif
 #  endif
 #  include <enet/enet.h>
+#  ifdef _WIN32
+#    include <mswsock.h> // SIO_UDP_CONNRESET
+#  endif
 #endif
 
 #include "netplay/net_session.hpp"
@@ -44,6 +47,10 @@ namespace {
 
 /** A joiner has this long to send a valid HELLO before being dropped. */
 constexpr auto HELLO_TIMEOUT = std::chrono::seconds(5);
+
+/** In a session: how long a silent machine is kept before it counts as gone (ms). */
+constexpr enet_uint32 SESSION_TIMEOUT_MIN_MS = 5000;
+constexpr enet_uint32 SESSION_TIMEOUT_MAX_MS = 10000;
 
 int s_enet_users = 0;
 
@@ -71,6 +78,25 @@ send_packet(ENetPeer* peer, Channel channel, const std::vector<uint8_t>& data)
   ENetPacket* packet = enet_packet_create(data.data(), data.size(), ENET_PACKET_FLAG_RELIABLE);
   if (packet && enet_peer_send(peer, channel, packet) != 0)
     enet_packet_destroy(packet); // Not queued: we still own it.
+}
+
+/**
+ * On Windows, a UDP packet sent to a port nobody listens on makes later
+ * send/receive calls on the same socket fail with WSAECONNRESET. ENet only
+ * ignores that on receive, so an unreachable host (or a client that
+ * vanished) would make every enet_host_service() call fail, stalling
+ * timeouts and traffic for all other peers. Turn that reporting off.
+ */
+void
+disable_udp_connreset(ENetHost* host)
+{
+#ifdef _WIN32
+  BOOL report = FALSE;
+  DWORD returned = 0;
+  WSAIoctl(host->socket, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr);
+#else
+  (void)host;
+#endif
 }
 
 std::string
@@ -107,6 +133,7 @@ struct NetSession::Impl
   std::vector<Event> events;
 
   int max_machines = MAX_MACHINES;
+  int service_errors = 0;
   std::optional<uint32_t> protocol_override;
   std::optional<std::string> game_version_override;
 
@@ -325,6 +352,8 @@ struct NetSession::Impl
           if (const PeerInfo* me = find_peer(self.id))
             self = *me; // The host may have renamed us.
           state = State::CONNECTED;
+          if (server)
+            enet_peer_timeout(server, 0, SESSION_TIMEOUT_MIN_MS, SESSION_TIMEOUT_MAX_MS);
           log_warning << "Netplay: joined as peer " << static_cast<int>(self.id)
                       << " (" << peers.size() << " machine(s) present)" << std::endl;
           events.push_back({ Event::Type::CONNECTED, self.id, self.name });
@@ -399,6 +428,7 @@ struct NetSession::Impl
       case ENET_EVENT_TYPE_CONNECT:
         if (role == Role::HOST)
         {
+          enet_peer_timeout(event.peer, 0, SESSION_TIMEOUT_MIN_MS, SESSION_TIMEOUT_MAX_MS);
           Remote r;
           r.peer = event.peer;
           r.connected_at = std::chrono::steady_clock::now();
@@ -505,6 +535,7 @@ NetSession::host(uint16_t port, const std::string& name, int local_players)
     d.destroy_host();
     return false;
   }
+  disable_udp_connreset(d.host);
 
   d.self.id = HOST_PEER_ID;
   if (d.self.name.find_first_not_of(' ') == std::string::npos)
@@ -538,6 +569,7 @@ NetSession::join(const std::string& address_text, uint16_t port, const std::stri
     d.destroy_host();
     return false;
   }
+  disable_udp_connreset(d.host);
 
   d.server = enet_host_connect(d.host, &address, CHANNEL_COUNT, 0);
   if (!d.server)
@@ -547,9 +579,11 @@ NetSession::join(const std::string& address_text, uint16_t port, const std::stri
     return false;
   }
 
-  // Give up on an unreachable host after a few seconds (ENet's default can
-  // be 30), and on a vanished peer mid-game after the same.
-  enet_peer_timeout(d.server, 0, 3000, 8000);
+  // ENet resends with doubling waits and only checks the timeout when a
+  // resend is due (about 0.5, 1.5, 3.5, 7.5, 15.5 s after sending). A 3 s
+  // limit therefore gives up on an unreachable host at about 3.5 s, rather
+  // than ENet's default of up to 30 s. Raised once we are in (see WELCOME).
+  enet_peer_timeout(d.server, 0, 2000, 3000);
 
   d.state = State::CONNECTING;
   log_warning << "Netplay: joining " << address_text << ":" << port << std::endl;
@@ -565,11 +599,14 @@ NetSession::poll(int timeout_ms)
 
   ENetEvent event;
   int wait = std::max(0, timeout_ms);
-  while (d.host && enet_host_service(d.host, &event, static_cast<enet_uint32>(wait)) > 0)
+  int result = 0;
+  while (d.host && (result = enet_host_service(d.host, &event, static_cast<enet_uint32>(wait))) > 0)
   {
     d.handle(event);
     wait = 0; // Only the first call may wait.
   }
+  if (d.host && result < 0 && d.service_errors++ == 0)
+    log_warning << "Netplay: network error while sending/receiving (further ones not logged)" << std::endl;
 
   if (d.role == Role::HOST)
     d.host_drop_silent_joiners();
