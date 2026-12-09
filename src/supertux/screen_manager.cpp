@@ -44,6 +44,7 @@
 #include "supertux/resources.hpp"
 #include "supertux/screen_fade.hpp"
 #include "netplay/net_game.hpp"
+#include "netplay/net_menus.hpp"
 #include "sprite/sprite.hpp"
 #include "supertux/sector.hpp"
 #include "util/log.hpp"
@@ -695,10 +696,21 @@ void ScreenManager::loop_iter()
     if (!net_game.can_step())
     {
       process_events();
-      // A paused game runs no steps, but the host still needs to use the
-      // pause menu (to resume, chat, or stop the game).
+      // A paused game runs no steps, but everyone still needs their menu
+      // (the host to resume; clients to chat or leave).
       if (net_game.is_paused())
-        m_menu_manager->process_input(m_input_manager.get_controller());
+      {
+        auto& controller = m_input_manager.get_controller();
+        if (!m_menu_manager->is_active() &&
+            controller.pressed_any(Control::ESCAPE, Control::START))
+        {
+          m_menu_manager->set_menu(std::make_unique<netplay::NetGameMenu>());
+        }
+        else
+        {
+          m_menu_manager->process_input(controller);
+        }
+      }
       elapsed_time = std::min(elapsed_time, seconds_per_step);
       break;
     }
