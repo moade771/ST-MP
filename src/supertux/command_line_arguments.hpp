@@ -96,6 +96,8 @@ public:
   bool netplay_auto_ready;
   bool netplay_bot;
   std::optional<int> netplay_frames;
+  std::optional<int> netplay_pause_at;
+  std::optional<int> netplay_pause_ms;
   std::optional<std::string> netplay_result;
   /** Host a netplay session (opens the lobby). */
   bool netplay_host;

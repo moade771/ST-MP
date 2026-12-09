@@ -795,6 +795,8 @@ Main::launch_game(const CommandLineArguments& args)
       automation.auto_ready = args.netplay_auto_ready;
       automation.bot = args.netplay_bot;
       automation.max_frames = static_cast<uint32_t>(args.netplay_frames.value_or(0));
+      automation.pause_at = static_cast<uint32_t>(args.netplay_pause_at.value_or(0));
+      automation.pause_ms = static_cast<uint32_t>(args.netplay_pause_ms.value_or(1000));
       automation.result_file = args.netplay_result.value_or("");
       net_game.set_automation(automation);
 

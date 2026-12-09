@@ -22,6 +22,7 @@
 
 class Path;
 class PathWalker;
+class Player;
 class TileMap;
 
 class Coin : public MovingSprite,
@@ -60,7 +61,8 @@ public:
 
   virtual void on_flip(float height) override;
 
-  void collect();
+  /** Collect the coin; pass the player who touched it for the LAN scoreboard. */
+  void collect(Player* player = nullptr);
 
 private:
   enum Type {

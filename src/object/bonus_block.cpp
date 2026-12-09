@@ -29,6 +29,7 @@
 #include "object/flower.hpp"
 #include "object/growup.hpp"
 #include "object/tuxdoll.hpp"
+#include "netplay/net_game.hpp"
 #include "object/player.hpp"
 #include "object/portable.hpp"
 #include "object/powerup.hpp"
@@ -359,6 +360,7 @@ BonusBlock::try_open(Player* player)
       Sector::get().add<BouncyCoin>(get_pos(), true, m_coin_sprite);
       SoundManager::current()->play("sounds/coin.wav", get_pos());
       player->get_status().add_coins(1, false);
+      netplay::NetGame::get().on_coin_collected(player->get_id());
       if (m_hit_counter != 0 && !m_parent_dispenser)
         Sector::get().get_level().m_stats.increment_coins();
       break;

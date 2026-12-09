@@ -22,6 +22,7 @@
 #include "object/bouncy_coin.hpp"
 #include "object/camera.hpp"
 #include "object/explosion.hpp"
+#include "netplay/net_game.hpp"
 #include "object/player.hpp"
 #include "object/portable.hpp"
 #include "supertux/constants.hpp"
@@ -142,8 +143,9 @@ Brick::try_break(Player* player, bool slider)
   if (m_coin_counter > 0 ) {
     Sector::get().add<BouncyCoin>(get_pos(), true);
     m_coin_counter--;
-    Player& player_one = *Sector::get().get_players()[0];
+    Player& player_one = player ? *player : *Sector::get().get_players()[0];
     player_one.get_status().add_coins(1);
+    netplay::NetGame::get().on_coin_collected(player_one.get_id());
     Sector::get().get_level().m_stats.increment_coins();
 
     if (m_coin_counter == 0)

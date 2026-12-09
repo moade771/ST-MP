@@ -695,6 +695,10 @@ void ScreenManager::loop_iter()
     if (!net_game.can_step())
     {
       process_events();
+      // A paused game runs no steps, but the host still needs to use the
+      // pause menu (to resume, chat, or stop the game).
+      if (net_game.is_paused())
+        m_menu_manager->process_input(m_input_manager.get_controller());
       elapsed_time = std::min(elapsed_time, seconds_per_step);
       break;
     }

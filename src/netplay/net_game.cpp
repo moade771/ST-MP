@@ -135,6 +135,7 @@ NetGame::NetGame() :
   m_host_in_game(false),
   m_local_level_status(LevelStatus::UNKNOWN),
   m_slots(),
+  m_player_coins(),
   m_total_players(0),
   m_local_base(0),
   m_local_count(0),
@@ -153,6 +154,10 @@ NetGame::NetGame() :
   m_saved_num_users(1),
   m_stalled(false),
   m_stall_start(),
+  m_paused(false),
+  m_saw_pause(false),
+  m_automation_pause_done(false),
+  m_automation_pause_until(),
   m_game_was_ended(false),
   m_bot_rng(),
   m_bot_held(),
@@ -670,6 +675,17 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
         }
       break;
 
+    case MessageType::PAUSE:
+      if (auto msg = decode_pause(data.data(), data.size()))
+        if (in_game() && m_paused != msg->paused)
+        {
+          m_paused = msg->paused;
+          if (m_paused)
+            m_saw_pause = true;
+          add_log(msg->paused ? "The host paused the game." : "The host resumed the game.");
+        }
+      break;
+
     case MessageType::GAME_END:
       if (auto msg = decode_game_end(data.data(), data.size()))
       {
@@ -725,6 +741,7 @@ NetGame::begin_game(const StartMessage& start)
   m_total_players = 0;
   for (const auto& slot : m_slots)
     m_total_players += slot.local_players;
+  m_player_coins.assign(static_cast<size_t>(m_total_players), 0);
   m_local_base = base;
   m_local_count = count;
   m_input_delay = start.input_delay;
@@ -736,6 +753,9 @@ NetGame::begin_game(const StartMessage& start)
   m_peer_hashes.clear();
   m_hashes_compared = 0;
   m_stalled = false;
+  m_paused = false;
+  m_saw_pause = false;
+  m_automation_pause_done = false;
   m_game_was_ended = false;
   m_notice.clear();
   m_automation_finishing = false;
@@ -821,6 +841,7 @@ NetGame::end_game(const std::string& notice)
   m_game_was_ended = true;
   m_phase = Phase::ENDING;
   m_stalled = false;
+  m_paused = false;
   write_result("ENDED: " + notice);
 
   MenuManager::instance().clear_menu_stack();
@@ -866,7 +887,9 @@ NetGame::restore_after_game()
   m_pending_inputs.clear();
   m_hashes.clear();
   m_peer_hashes.clear();
+  m_player_coins.clear();
   m_stalled = false;
+  m_paused = false;
 
   m_phase = m_session ? Phase::LOBBY : Phase::NONE;
   m_ready = false;
@@ -878,6 +901,27 @@ NetGame::restore_after_game()
     host_broadcast_lobby();
   }
   touch();
+}
+
+void
+NetGame::set_paused(bool paused)
+{
+  if (!is_host() || m_phase != Phase::PLAYING || m_paused == paused)
+    return;
+
+  m_paused = paused;
+  PauseMessage msg;
+  msg.paused = paused;
+  m_session->broadcast(CHANNEL_CONTROL, encode(msg));
+  m_session->flush();
+  add_log(paused ? "Game paused for everyone." : "Game resumed.");
+  touch();
+}
+
+void
+NetGame::toggle_pause()
+{
+  set_paused(!m_paused);
 }
 
 void
@@ -1050,6 +1094,14 @@ NetGame::is_dropped(uint8_t peer_id, uint32_t frame) const
 }
 
 void
+NetGame::on_coin_collected(int player_id)
+{
+  if (!in_game() || player_id < 0 || player_id >= static_cast<int>(m_player_coins.size()))
+    return;
+  ++m_player_coins[static_cast<size_t>(player_id)];
+}
+
+void
 NetGame::remove_dropped_players()
 {
   if (m_dropped.empty() || !m_game_session)
@@ -1113,6 +1165,10 @@ NetGame::can_step()
 
   if (m_phase != Phase::PLAYING)
     return true;
+
+  // The host froze the shared simulation: no machine advances a frame.
+  if (m_paused)
+    return false;
 
   if (m_automation_finishing)
     return false;
@@ -1234,6 +1290,54 @@ NetGame::player_label(int player_id) const
 }
 
 void
+NetGame::draw_scores(DrawingContext& context) const
+{
+  if (m_total_players < 2 || m_player_coins.size() < static_cast<size_t>(m_total_players) || m_stalled)
+    return;
+
+  std::vector<std::string> entries;
+  for (int p = 0; p < m_total_players; ++p)
+  {
+    std::string label = player_label(p);
+    if (label.empty())
+      continue;
+    const bool mine = p >= m_local_base && p < m_local_base + m_local_count;
+    entries.push_back((mine ? "*" : "") + sanitize_text(label, 18) + " " +
+                      std::to_string(m_player_coins[static_cast<size_t>(p)]));
+  }
+  if (entries.empty())
+    return;
+
+  constexpr size_t PER_LINE = 4;
+  std::vector<std::string> rows;
+  for (size_t i = 0; i < entries.size(); i += PER_LINE)
+  {
+    std::string row;
+    for (size_t j = i; j < entries.size() && j < i + PER_LINE; ++j)
+      row += (j == i ? "" : "   ") + entries[j];
+    rows.push_back(row);
+  }
+
+  float width = 0.0f;
+  for (const auto& row : rows)
+    width = std::max(width, Resources::small_font->get_text_width(row));
+  const float line_height = Resources::small_font->get_height() + 2.0f;
+  const float panel_width = width + 16.0f;
+  const float panel_height = line_height * static_cast<float>(rows.size()) + 8.0f;
+  const float left = (context.get_width() - panel_width) / 2.0f;
+  context.color().draw_filled_rect(Rectf(left, 4.0f, left + panel_width, 4.0f + panel_height),
+                                   Color(0.0f, 0.0f, 0.0f, 0.55f), LAYER_HUD - 1);
+  float y = 8.0f;
+  for (const auto& row : rows)
+  {
+    context.color().draw_text(Resources::small_font, row,
+                              Vector(context.get_width() / 2.0f, y), ALIGN_CENTER, LAYER_HUD,
+                              Color(1.0f, 1.0f, 1.0f, 0.95f));
+    y += line_height;
+  }
+}
+
+void
 NetGame::draw_name_tags(DrawingContext& context) const
 {
   if (!m_game_session || !m_game_session->has_current_sector())
@@ -1290,8 +1394,25 @@ NetGame::draw_overlay(DrawingContext& context) const
   {
     draw_name_tags(context);
     draw_recent_messages(context);
+    draw_scores(context);
   }
-  if (m_phase != Phase::PLAYING || !m_stalled || m_automation_finishing)
+
+  if (m_paused && (m_phase == Phase::PLAYING || m_phase == Phase::STARTING))
+  {
+    const std::string title = is_host() ? "Game paused" : "The host paused the game";
+    const std::string hint = is_host() ? "Open the menu to resume." : "Please wait.";
+    const float width = context.get_width();
+    const float banner_height = Resources::normal_font->get_height() * 2.0f + 32.0f;
+    const float top = context.get_height() * 0.4f;
+    context.color().draw_filled_rect(Rectf(width * 0.2f, top, width * 0.8f, top + banner_height),
+                                     Color(0.0f, 0.0f, 0.0f, 0.7f), LAYER_GUI + 20);
+    context.color().draw_text(Resources::normal_font, title, Vector(width / 2.0f, top + 8.0f), ALIGN_CENTER,
+                              LAYER_GUI + 21, Color(1.0f, 0.9f, 0.4f));
+    context.color().draw_text(Resources::small_font, hint, Vector(width / 2.0f, top + 16.0f + Resources::normal_font->get_height()),
+                              ALIGN_CENTER, LAYER_GUI + 21, Color(1.0f, 1.0f, 1.0f));
+  }
+
+  if (m_phase != Phase::PLAYING || !m_stalled || m_automation_finishing || m_paused)
     return;
   const auto waited = std::chrono::steady_clock::now() - m_stall_start;
   if (waited < std::chrono::milliseconds(250))
@@ -1329,7 +1450,8 @@ void
 NetGame::run_automation()
 {
   const Automation& a = m_automation;
-  if (a.result_file.empty() && a.level.empty() && !a.auto_ready && a.start_when_machines <= 0)
+  if (a.result_file.empty() && a.level.empty() && !a.auto_ready && a.start_when_machines <= 0 &&
+      a.pause_at == 0)
     return;
 
   if (m_phase == Phase::LOBBY && is_connected())
@@ -1346,6 +1468,19 @@ NetGame::run_automation()
     {
       set_ready(true);
     }
+  }
+
+  if (m_phase == Phase::PLAYING && is_host() && a.pause_at > 0 &&
+      !m_automation_pause_done && m_frame >= a.pause_at)
+  {
+    m_automation_pause_done = true;
+    m_automation_pause_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(a.pause_ms);
+    set_paused(true);
+  }
+  if (m_paused && m_automation_pause_done &&
+      std::chrono::steady_clock::now() >= m_automation_pause_until)
+  {
+    set_paused(false);
   }
 
   if (m_phase == Phase::PLAYING && a.max_frames > 0 && m_frame >= a.max_frames && !m_automation_finishing)
@@ -1365,12 +1500,19 @@ NetGame::run_automation()
       for (const Player* player : m_game_session->get_current_sector().get_players())
         if (player->is_valid())
           ++players;
-    const std::string tail = ", " + std::to_string(players) + " players in the level";
+    std::string coins;
+    for (size_t i = 0; i < m_player_coins.size(); ++i)
+      coins += (i ? "/" : "") + std::to_string(m_player_coins[i]);
+    const std::string tail = ", " + std::to_string(players) + " players in the level" +
+                             (coins.empty() ? "" : ", coins " + coins);
+    const std::string pause = is_host()
+      ? ((a.pause_at > 0 && m_automation_pause_done) ? ", pause tested" : "")
+      : (m_saw_pause ? ", pause seen" : "");
     if (is_host())
       write_result("VERIFIED: " + std::to_string(m_frame) + " frames, " + std::to_string(m_hashes_compared) +
-                   " checksums matched" + tail);
+                   " checksums matched" + tail + pause);
     else
-      write_result("FINISHED: " + std::to_string(m_frame) + " frames" + tail);
+      write_result("FINISHED: " + std::to_string(m_frame) + " frames" + tail + pause);
     m_automation_finishing = false;
     m_automation = Automation();
     if (ScreenManager::current())

@@ -338,4 +338,24 @@ decode_player_drop(const uint8_t* data, size_t size)
   return finish(*r, msg);
 }
 
+std::vector<uint8_t>
+encode(const PauseMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::PAUSE));
+  w.u8(msg.paused ? 1 : 0);
+  return w.data();
+}
+
+std::optional<PauseMessage>
+decode_pause(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::PAUSE);
+  if (!r)
+    return std::nullopt;
+  PauseMessage msg;
+  msg.paused = r->u8() != 0;
+  return finish(*r, msg);
+}
+
 } // namespace netplay

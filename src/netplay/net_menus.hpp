@@ -113,15 +113,16 @@ private:
   NetLevelMenu& operator=(const NetLevelMenu&) = delete;
 };
 
-/** Escape during a LAN game. The game keeps running underneath. */
+/** Escape during a LAN game. The host can pause everyone from here. */
 class NetGameMenu final : public Menu
 {
 public:
   NetGameMenu();
   void menu_action(MenuItem& item) override;
+  bool on_back_action() override;
 
 private:
-  enum { MNID_CONTINUE = 1, MNID_SEND, MNID_LEAVE };
+  enum { MNID_CONTINUE = 1, MNID_SEND, MNID_LEAVE, MNID_PAUSE };
   std::string m_chat;
 
 private:

@@ -19,6 +19,7 @@
 #include "audio/sound_manager.hpp"
 #include "audio/sound_source.hpp"
 #include "editor/editor.hpp"
+#include "netplay/net_game.hpp"
 #include "object/bouncy_coin.hpp"
 #include "object/player.hpp"
 #include "object/tilemap.hpp"
@@ -154,7 +155,7 @@ Coin::check_state()
 }
 
 void
-Coin::collect()
+Coin::collect(Player* player)
 {
   static Timer sound_timer;
   static int pitch_one = 128;
@@ -165,6 +166,9 @@ Coin::collect()
 
   if (!is_valid())
     return;
+
+  if (player)
+    netplay::NetGame::get().on_coin_collected(player->get_id());
 
   if (!sound_timer.started()) {
     pitch_one = tile;
@@ -242,7 +246,7 @@ Coin::collision(MovingObject& other, const CollisionHit& )
   if (player == nullptr)
     return ABORT_MOVE;
   if (m_col.get_bbox().overlaps(player->get_bbox().grown(-0.1f)))
-    collect();
+    collect(player);
   return ABORT_MOVE;
 }
 

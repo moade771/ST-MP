@@ -393,18 +393,33 @@ NetLevelMenu::menu_action(MenuItem& item)
 
 NetGameMenu::NetGameMenu()
 {
+  const auto& game = NetGame::get();
   add_label("LAN game");
   add_hl();
-  add_inactive("The game keeps running for everyone.");
-  add_entry(MNID_CONTINUE, "Continue");
+  if (game.is_paused())
+    add_inactive("The game is paused for everyone.");
+  else
+    add_inactive("The game keeps running for everyone.");
+  if (game.is_host())
+    add_entry(MNID_PAUSE, "Pause / resume for everyone");
+  add_entry(MNID_CONTINUE, game.is_paused() && game.is_host() ? "Resume and continue" : "Continue");
   add_hl();
   add_textfield("Chat", &m_chat);
   add_entry(MNID_SEND, "Send message");
   add_hl();
-  if (NetGame::get().is_host())
+  if (game.is_host())
     add_entry(MNID_LEAVE, "Stop the game (everyone returns to the lobby)");
   else
     add_entry(MNID_LEAVE, "Leave the game (the others play on)");
+}
+
+bool
+NetGameMenu::on_back_action()
+{
+  // Closing the host's menu must not strand everyone in a paused game.
+  if (NetGame::get().is_host() && NetGame::get().is_paused())
+    NetGame::get().set_paused(false);
+  return true;
 }
 
 void
@@ -413,7 +428,13 @@ NetGameMenu::menu_action(MenuItem& item)
   switch (item.get_id())
   {
     case MNID_CONTINUE:
+      if (NetGame::get().is_host() && NetGame::get().is_paused())
+        NetGame::get().set_paused(false);
       MenuManager::instance().clear_menu_stack();
+      break;
+
+    case MNID_PAUSE:
+      NetGame::get().toggle_pause();
       break;
 
     case MNID_SEND:

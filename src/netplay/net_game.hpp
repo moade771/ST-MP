@@ -83,6 +83,8 @@ public:
     bool auto_ready = false;        ///< Client: mark ready as soon as we have the level
     bool bot = false;               ///< Play with a simple bot instead of the keyboard
     uint32_t max_frames = 0;        ///< Stop the game after this many frames and quit
+    uint32_t pause_at = 0;          ///< Host: pause at this frame (test aid)
+    uint32_t pause_ms = 1000;       ///< Host: how long to stay paused
     std::string result_file;        ///< Where to write the outcome
   };
 
@@ -146,6 +148,12 @@ public:
   uint32_t get_revision() const { return m_revision; }
 
   // ---- Game
+  /** Host: freeze or resume the shared game on every machine. */
+  void set_paused(bool paused);
+  void toggle_pause();
+  bool is_paused() const { return m_paused; }
+  /** A player touched a coin: count it for the in-game scoreboard. */
+  void on_coin_collected(int player_id);
   /** In-game menu: leave this game (host: back to the lobby for all). */
   void leave_game();
   /** Called by the lobby screen when it comes back on top after a game. */
@@ -190,6 +198,7 @@ private:
   bool is_dropped(uint8_t peer_id, uint32_t frame) const;
   void remove_dropped_players();
   std::string player_label(int player_id) const;
+  void draw_scores(DrawingContext& context) const;
   void draw_name_tags(DrawingContext& context) const;
   void draw_recent_messages(DrawingContext& context) const;
   void host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash);
@@ -217,6 +226,7 @@ private:
 
   // Game state
   std::vector<GameSlot> m_slots;
+  std::vector<uint32_t> m_player_coins; ///< Coins each player touched, for the scoreboard
   int m_total_players;
   int m_local_base;          ///< Our first player's slot
   int m_local_count;
@@ -235,6 +245,10 @@ private:
   int m_saved_num_users;
   bool m_stalled;
   std::chrono::steady_clock::time_point m_stall_start;
+  bool m_paused;             ///< The host froze the shared game
+  bool m_saw_pause;          ///< Client: the host paused the game at least once
+  bool m_automation_pause_done; ///< The test pause already happened this game
+  std::chrono::steady_clock::time_point m_automation_pause_until;
   bool m_game_was_ended;     ///< end_game() ran (vs. the level simply finishing)
 
   // Bot

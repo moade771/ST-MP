@@ -61,6 +61,8 @@ CommandLineArguments::CommandLineArguments() :
   netplay_auto_ready(false),
   netplay_bot(false),
   netplay_frames(),
+  netplay_pause_at(),
+  netplay_pause_ms(),
   netplay_result(),
   netplay_host(false),
   netplay_join(),
@@ -155,6 +157,8 @@ CommandLineArguments::print_help(const char* arg0) const
     << "  --netplay-auto-ready         (Testing) Join: mark ready as soon as the level is known" << "\n"
     << "  --netplay-bot                (Testing) A bot plays instead of the keyboard" << "\n"
     << "  --netplay-frames N           (Testing) End the game after N frames and quit" << "\n"
+    << "  --netplay-pause-at N         (Testing) Host: pause the game at frame N" << "\n"
+    << "  --netplay-pause-ms N         (Testing) Host: stay paused for N milliseconds" << "\n"
     << "  --netplay-result FILE        (Testing) Write how the game went to FILE" << "\n"
     << "\n"
     << _("Directory Options:") << "\n"
@@ -373,7 +377,8 @@ CommandLineArguments::parse_args(int argc, char** argv)
       else
         netplay_result = std::string(argv[i]);
     }
-    else if (arg == "--netplay-start-when" || arg == "--netplay-frames")
+    else if (arg == "--netplay-start-when" || arg == "--netplay-frames" ||
+             arg == "--netplay-pause-at" || arg == "--netplay-pause-ms")
     {
       if (i + 1 >= argc)
         throw std::runtime_error(arg + " needs a number");
@@ -383,8 +388,12 @@ CommandLineArguments::parse_args(int argc, char** argv)
         throw std::runtime_error(arg + " must be at least 1");
       if (arg == "--netplay-start-when")
         netplay_start_when = value;
-      else
+      else if (arg == "--netplay-frames")
         netplay_frames = value;
+      else if (arg == "--netplay-pause-at")
+        netplay_pause_at = value;
+      else
+        netplay_pause_ms = value;
     }
     else if (arg == "--netplay-auto-ready")
     {

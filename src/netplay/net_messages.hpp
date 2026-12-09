@@ -122,8 +122,15 @@ struct PlayerDropMessage
   uint32_t frame = 0;
 };
 
+/** The host froze or resumed the shared game. */
+struct PauseMessage
+{
+  bool paused = false;
+};
+
 std::vector<uint8_t> encode(const LobbyStateMessage& msg);
 std::vector<uint8_t> encode(const PlayerDropMessage& msg);
+std::vector<uint8_t> encode(const PauseMessage& msg);
 std::vector<uint8_t> encode(const ReadyMessage& msg);
 std::vector<uint8_t> encode(const StartMessage& msg);
 std::vector<uint8_t> encode(const InputMessage& msg);
@@ -139,5 +146,6 @@ std::optional<FrameMessage> decode_frame(const uint8_t* data, size_t size);
 std::optional<HashMessage> decode_hash(const uint8_t* data, size_t size);
 std::optional<GameEndMessage> decode_game_end(const uint8_t* data, size_t size);
 std::optional<PlayerDropMessage> decode_player_drop(const uint8_t* data, size_t size);
+std::optional<PauseMessage> decode_pause(const uint8_t* data, size_t size);
 
 } // namespace netplay

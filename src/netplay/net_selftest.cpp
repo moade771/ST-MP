@@ -185,6 +185,12 @@ test_protocol(Report& r)
   const auto hash_back = decode_hash(hash_bytes.data(), hash_bytes.size());
   r.check(hash_back && hash_back->frame == 90 && hash_back->hash == hash.hash, "HASH round-trips (64-bit)");
 
+  PauseMessage pause;
+  pause.paused = true;
+  const auto pause_bytes = encode(pause);
+  const auto pause_back = decode_pause(pause_bytes.data(), pause_bytes.size());
+  r.check(pause_back && pause_back->paused, "PAUSE round-trips");
+
   LobbyStateMessage lobby;
   lobby.level_path = "levels/a.stl";
   lobby.level_title = "A";
@@ -202,6 +208,9 @@ test_protocol(Report& r)
       game_truncations_rejected = false;
   for (size_t n = 0; n < frame_bytes.size(); ++n)
     if (decode_frame(frame_bytes.data(), n))
+      game_truncations_rejected = false;
+  for (size_t n = 0; n < pause_bytes.size(); ++n)
+    if (decode_pause(pause_bytes.data(), n))
       game_truncations_rejected = false;
   r.check(game_truncations_rejected, "truncated game messages are rejected");
   r.check(peek_type(frame_bytes.data(), frame_bytes.size()) == MessageType::FRAME &&

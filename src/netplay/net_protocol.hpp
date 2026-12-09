@@ -37,7 +37,7 @@ namespace netplay {
 constexpr uint16_t DEFAULT_PORT = 3474;
 
 /** Bump whenever the message format changes. Peers must match exactly. */
-constexpr uint32_t PROTOCOL_VERSION = 3;
+constexpr uint32_t PROTOCOL_VERSION = 4;
 
 /** Identifies a SuperTux netplay HELLO, to reject stray traffic. */
 constexpr uint32_t PROTOCOL_MAGIC = 0x504E5453; // "STNP"
@@ -78,7 +78,8 @@ enum class MessageType : uint8_t
   FRAME = 20,        ///< host -> clients: everyone's buttons for one frame
   HASH = 21,         ///< client -> host: state checksum after a frame
   GAME_END = 22,     ///< host -> clients: the game ended early (and why)
-  PLAYER_DROP = 23   ///< host -> clients: a machine left; its players go from a given frame
+  PLAYER_DROP = 23,  ///< host -> clients: a machine left; its players go from a given frame
+  PAUSE = 24         ///< host -> clients: freeze/resume the shared game
 };
 
 /** True for the lobby and game messages that NetSession passes through. */
