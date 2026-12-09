@@ -193,6 +193,11 @@ public:
   bool multiplayer_buzz_controllers;
   bool multiplayer_no_limit;
 
+  // LAN multiplayer: what was typed last time.
+  std::string netplay_name;
+  std::string netplay_address;
+  int netplay_port;
+
   std::string repository_url;
 
   bool is_christmas() const;

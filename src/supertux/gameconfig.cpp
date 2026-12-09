@@ -142,6 +142,9 @@ Config::Config() :
   multiplayer_multibind(false),
   multiplayer_buzz_controllers(true),
   multiplayer_no_limit(false),
+  netplay_name("Player"),
+  netplay_address("127.0.0.1"),
+  netplay_port(3474),
   touch_haptic_feedback(true),
   touch_just_directional(true),
   repository_url()
@@ -298,6 +301,9 @@ Config::load()
   config_mapping.get("multiplayer_auto_manage_players", multiplayer_auto_manage_players);
   config_mapping.get("multiplayer_multibind", multiplayer_multibind);
   config_mapping.get("multiplayer_buzz_controllers", multiplayer_buzz_controllers);
+  config_mapping.get("netplay_name", netplay_name);
+  config_mapping.get("netplay_address", netplay_address);
+  config_mapping.get("netplay_port", netplay_port);
   config_mapping.get("multiplayer_no_limit", multiplayer_no_limit);
   config_mapping.get("preferred_text_editor", preferred_text_editor);
 
@@ -480,6 +486,9 @@ Config::save()
   writer.write("multiplayer_multibind", multiplayer_multibind);
   writer.write("multiplayer_buzz_controllers", multiplayer_buzz_controllers);
   writer.write("multiplayer_no_limit", multiplayer_no_limit);
+  writer.write("netplay_name", netplay_name);
+  writer.write("netplay_address", netplay_address);
+  writer.write("netplay_port", netplay_port);
   writer.write("preferred_text_editor", preferred_text_editor);
 
   writer.start_list("interface_colors");

@@ -21,6 +21,7 @@
 #include "control/input_manager.hpp"
 #include "control/joystick_config.hpp"
 #include "gui/menu_manager.hpp"
+#include "netplay/net_game.hpp"
 #include "object/player.hpp"
 #include "supertux/gameconfig.hpp"
 #include "supertux/globals.hpp"
@@ -81,10 +82,14 @@ JoystickManager::on_joystick_added(int joystick_index)
     if (SDL_GetNumJoystickHats(joystick) > max_joyhats)
       max_joyhats = SDL_GetNumJoystickHats(joystick);
 
+    // In a LAN game the players are fixed (see GameControllerManager).
+    const auto& net_game = netplay::NetGame::get();
+    const bool netplay = net_game.in_game();
     if (!parent->m_use_game_controller && g_config->multiplayer_auto_manage_players)
     {
-      int id = parent->get_num_users();
-      for (int i = 0; i < parent->get_num_users(); i++)
+      const int limit = netplay ? net_game.get_local_player_count() : parent->get_num_users();
+      int id = netplay ? -1 : parent->get_num_users();
+      for (int i = 0; i < limit; i++)
       {
         if (!parent->has_corresponsing_controller(i) && !parent->m_uses_keyboard[i])
         {
@@ -98,7 +103,7 @@ JoystickManager::on_joystick_added(int joystick_index)
 
       joysticks[joystick] = id;
 
-      if (GameSession::current() && !GameSession::current()->get_savegame().is_title_screen() && id != 0)
+      if (!netplay && GameSession::current() && !GameSession::current()->get_savegame().is_title_screen() && id != 0)
       {
         GameSession::current()->on_player_added(id);
       }
@@ -124,8 +129,8 @@ JoystickManager::on_joystick_removed(int instance_id)
     joysticks.erase(it);
 
     if (!parent->m_use_game_controller && g_config->multiplayer_auto_manage_players
-        && deleted_player_id != 0 && !parent->m_uses_keyboard[deleted_player_id] &&
-        GameSession::current())
+        && deleted_player_id > 0 && !parent->m_uses_keyboard[deleted_player_id] &&
+        GameSession::current() && !netplay::NetGame::get().in_game())
     {
       GameSession::current()->on_player_removed(deleted_player_id);
     }

@@ -7,6 +7,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1
 #   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1 -Frames 4000 -Clients 2
+#   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1 -Clients 2 -LeaveAt 600
 
 param(
   [string]$Exe = "",
@@ -17,7 +18,10 @@ param(
   [int]$TimeoutSeconds = 180,
   # Make client 1 report a wrong checksum from this frame on; the test then
   # passes only if the host catches it.
-  [int]$FakeDesyncAt = 0
+  [int]$FakeDesyncAt = 0,
+  # Make client 1 quit at this frame; the others must play on to the end
+  # and stay in sync.
+  [int]$LeaveAt = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +48,9 @@ $copies += Start-Copy "Host" @("--netplay-host", "--netplay-level", $Level, "--n
 Start-Sleep -Seconds 2
 for ($i = 1; $i -le $Clients; $i++) {
   if ($FakeDesyncAt -gt 0 -and $i -eq 1) { $env:SUPERTUX_NETPLAY_FAKE_DESYNC = "$FakeDesyncAt" } else { Remove-Item Env:SUPERTUX_NETPLAY_FAKE_DESYNC -ErrorAction SilentlyContinue }
-  $copies += Start-Copy "Client$i" @("--netplay-join", "127.0.0.1", "--netplay-auto-ready") ("{0}x{1}" -f (800 + 200 * $i), (500 + 100 * $i))
+  $clientArgs = @("--netplay-join", "127.0.0.1", "--netplay-auto-ready")
+  if ($LeaveAt -gt 0 -and $i -eq 1) { $clientArgs += @("--netplay-frames", $LeaveAt) }
+  $copies += Start-Copy "Client$i" $clientArgs ("{0}x{1}" -f (800 + 200 * $i), (500 + 100 * $i))
 }
 
 Remove-Item Env:SUPERTUX_NETPLAY_FAKE_DESYNC -ErrorAction SilentlyContinue
@@ -73,6 +79,10 @@ foreach ($c in $copies) {
 }
 $hostText = if (Test-Path $copies[0].Result) { Get-Content $copies[0].Result -Raw } else { "" }
 if ($hostText -match "VERIFIED: \d+ frames, 0 checksums") { $ok = $false; Write-Host "No checksums were compared." }
+# Every machine's Tux must be in the level (minus the one that left).
+$expectedPlayers = if ($LeaveAt -gt 0) { $machines - 1 } else { $machines }
+if ($hostText -notmatch ", $expectedPlayers players in the level") { $ok = $false; Write-Host "Expected $expectedPlayers players in the level." }
+if ($LeaveAt -gt 0 -and -not ($hostText -match "VERIFIED: (\d+) frames" -and [int]$Matches[1] -ge $Frames)) { $ok = $false; Write-Host "The host did not play on to frame $Frames." }
 
 Write-Host ""
 if ($ok) { Write-Host "PASSED: the machines stayed in sync."; exit 0 }

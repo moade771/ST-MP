@@ -65,6 +65,9 @@ public:
   const Controller& get_player_controller(int player_id = 0) const;
 
   /** Netplay: route get_player_controller() to these (empty to stop). */
+  /** Whether players are driven by routed controllers (a LAN game): then
+      every player exists, with or without a device on this computer. */
+  bool routes_players() const { return !m_player_controllers.empty(); }
   void set_player_controllers(std::vector<Controller*> controllers);
 
   /** Netplay: adds or removes users to reach count, ignoring the player limit. */

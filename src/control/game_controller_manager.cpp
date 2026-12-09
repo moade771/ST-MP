@@ -20,6 +20,7 @@
 
 #include "editor/editor.hpp"
 #include "control/input_manager.hpp"
+#include "netplay/net_game.hpp"
 #include "object/player.hpp"
 #include "supertux/gameconfig.hpp"
 #include "supertux/globals.hpp"
@@ -228,10 +229,15 @@ GameControllerManager::on_controller_added(int joystick_index)
     {
       m_game_controllers[game_controller] = -1;
 
+      // In a LAN game the players are fixed: a new pad can only take over
+      // one of this computer's own players, and nobody is added.
+      const auto& net_game = netplay::NetGame::get();
+      const bool netplay = net_game.in_game();
       if (m_parent->m_use_game_controller && g_config->multiplayer_auto_manage_players)
       {
-        int id = m_parent->get_num_users();
-        for (int i = 0; i < m_parent->get_num_users(); i++)
+        const int limit = netplay ? net_game.get_local_player_count() : m_parent->get_num_users();
+        int id = netplay ? -1 : m_parent->get_num_users();
+        for (int i = 0; i < limit; i++)
         {
           if (!m_parent->has_corresponsing_controller(i) && !m_parent->m_uses_keyboard[i])
           {
@@ -245,7 +251,7 @@ GameControllerManager::on_controller_added(int joystick_index)
 
         m_game_controllers[game_controller] = id;
 
-        if (GameSession::current() && (savegame && savegame->is_title_screen()) && id != 0)
+        if (!netplay && GameSession::current() && (savegame && savegame->is_title_screen()) && id != 0)
         {
           GameSession::current()->on_player_added(id);
         }
@@ -270,8 +276,8 @@ GameControllerManager::on_controller_removed(int instance_id)
     m_game_controllers.erase(it);
 
     if (m_parent->m_use_game_controller && g_config->multiplayer_auto_manage_players
-        && deleted_player_id != 0 && !m_parent->m_uses_keyboard[deleted_player_id] &&
-        GameSession::current())
+        && deleted_player_id > 0 && !m_parent->m_uses_keyboard[deleted_player_id] &&
+        GameSession::current() && !netplay::NetGame::get().in_game())
     {
       GameSession::current()->on_player_removed(deleted_player_id);
     }

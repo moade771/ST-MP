@@ -101,7 +101,8 @@ Level::initialize()
   {
     for (int id = 1; id < InputManager::current()->get_num_users() || id == 0; id++)
     {
-      if (!InputManager::current()->has_corresponsing_controller(id)
+      if (!InputManager::current()->routes_players()
+          && !InputManager::current()->has_corresponsing_controller(id)
           && !InputManager::current()->m_uses_keyboard[id])
         continue;
 

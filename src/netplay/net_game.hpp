@@ -24,6 +24,9 @@
 #include <string>
 #include <vector>
 
+#include <functional>
+
+#include "netplay/net_discovery.hpp"
 #include "netplay/net_messages.hpp"
 #include "netplay/net_session.hpp"
 
@@ -87,6 +90,8 @@ public:
   static constexpr uint8_t INPUT_DELAY = 3;
   /** Clients send a checksum every this many frames. */
   static constexpr uint32_t HASH_INTERVAL = 30;
+  /** Long network timeouts last from game start to this frame. */
+  static constexpr uint32_t PATIENT_UNTIL_FRAME = 30;
 
 public:
   static NetGame& get();
@@ -109,6 +114,15 @@ public:
   /** One line about the connection: "Connecting...", "Hosting on port 3474", errors. */
   std::string get_status_text() const;
 
+  // ---- Finding games on the network
+  void start_search();
+  void stop_search();
+  const std::vector<FoundGame>& get_found_games() const { return m_finder.get_games(); }
+  /** Called whenever the list of found games changes. */
+  void set_search_listener(std::function<void()> listener) { m_search_listener = std::move(listener); }
+  /** Host: whether others can find this game without typing the address. */
+  bool is_discoverable() const { return m_responder.is_running(); }
+
   // ---- Lobby
   std::vector<LobbyPeer> get_lobby_peers() const;
   /** Host: pick the level everyone will play (a PhysFS path). */
@@ -118,6 +132,10 @@ public:
   /** Client: mark ourselves ready (only works once we have the level). */
   void set_ready(bool ready);
   bool is_ready() const { return m_ready; }
+  /** Client: whether the host is in a game right now (we join the next one). */
+  bool is_host_in_game() const { return m_host_in_game; }
+  /** In a game: how many players this machine controls (they use local users 0..n-1). */
+  int get_local_player_count() const { return m_local_count; }
   /** Host: whether the game can start; if not, why. */
   bool can_start(std::string* why = nullptr) const;
   /** Host: start the game for everyone. */
@@ -167,6 +185,13 @@ private:
   uint32_t sample_local_mask(int local_index);
   uint32_t bot_mask(int local_index);
   void host_add_input(uint8_t peer_id, uint32_t frame, const std::vector<uint32_t>& masks);
+  void host_complete_frames();
+  void host_drop_machine(uint8_t peer_id, const std::string& name);
+  bool is_dropped(uint8_t peer_id, uint32_t frame) const;
+  void remove_dropped_players();
+  std::string player_label(int player_id) const;
+  void draw_name_tags(DrawingContext& context) const;
+  void draw_recent_messages(DrawingContext& context) const;
   void host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash);
   void on_desync(uint32_t frame, const std::string& who);
   void run_automation();
@@ -176,6 +201,8 @@ private:
   std::unique_ptr<NetSession> m_session;
   Phase m_phase;
   std::deque<std::string> m_log;
+  /** Recent log lines with when they came, shown over the game for a while. */
+  std::deque<std::pair<std::chrono::steady_clock::time_point, std::string>> m_recent;
   std::string m_notice;     ///< Shown in the lobby (e.g. why the last game ended)
   uint32_t m_revision;
 
@@ -185,6 +212,7 @@ private:
   uint32_t m_level_checksum;
   std::map<uint8_t, LobbyPeerState> m_lobby; ///< By peer id
   bool m_ready;                              ///< Client: our ready flag
+  bool m_host_in_game;                       ///< Client: the host is playing a game
   LevelStatus m_local_level_status;
 
   // Game state
@@ -194,6 +222,7 @@ private:
   int m_local_count;
   uint8_t m_input_delay;
   uint32_t m_frame;          ///< Next frame to simulate
+  std::map<uint8_t, uint32_t> m_dropped; ///< Machines that left: their players are gone from this frame
   std::map<uint32_t, std::vector<uint32_t>> m_frames;     ///< Full inputs, by frame
   std::map<uint32_t, std::map<uint8_t, std::vector<uint32_t>>> m_pending_inputs; ///< Host
   std::map<uint32_t, uint64_t> m_hashes;                  ///< Ours, by frame
@@ -212,6 +241,10 @@ private:
   std::mt19937 m_bot_rng;
   std::vector<uint32_t> m_bot_held;
   std::vector<int> m_bot_timer;
+
+  DiscoveryResponder m_responder;
+  DiscoveryFinder m_finder;
+  std::function<void()> m_search_listener;
 
   Automation m_automation;
   std::chrono::steady_clock::time_point m_automation_done_at;

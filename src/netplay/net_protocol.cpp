@@ -260,7 +260,7 @@ peek_type(const uint8_t* data, size_t size)
   const bool session_message = t >= static_cast<uint8_t>(MessageType::HELLO) &&
                                t <= static_cast<uint8_t>(MessageType::CHAT);
   const bool game_message = t >= static_cast<uint8_t>(MessageType::LOBBY_STATE) &&
-                            t <= static_cast<uint8_t>(MessageType::GAME_END);
+                            t <= static_cast<uint8_t>(MessageType::PLAYER_DROP);
   if (!session_message && !game_message)
     return std::nullopt;
   return static_cast<MessageType>(t);
@@ -270,7 +270,7 @@ bool
 is_game_message(MessageType type)
 {
   return static_cast<uint8_t>(type) >= static_cast<uint8_t>(MessageType::LOBBY_STATE) &&
-         static_cast<uint8_t>(type) <= static_cast<uint8_t>(MessageType::GAME_END);
+         static_cast<uint8_t>(type) <= static_cast<uint8_t>(MessageType::PLAYER_DROP);
 }
 
 std::optional<HelloMessage>

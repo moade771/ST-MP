@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gui/menu.hpp"
+#include "netplay/net_discovery.hpp"
 
 namespace netplay {
 
@@ -29,17 +30,30 @@ public:
   NetMenu();
   void menu_action(MenuItem& item) override;
 
-  /** Kept for the whole run, so the fields stay filled in. */
-  static std::string s_name;
-  static std::string s_address;
-  static int s_port;
-
 private:
-  enum { MNID_HOST = 1, MNID_JOIN };
+  enum { MNID_HOST = 1, MNID_JOIN, MNID_FIND };
 
 private:
   NetMenu(const NetMenu&) = delete;
   NetMenu& operator=(const NetMenu&) = delete;
+};
+
+/** Games hosted on the local network; pick one to join. */
+class NetFindMenu final : public Menu
+{
+public:
+  NetFindMenu();
+  ~NetFindMenu() override;
+  void menu_action(MenuItem& item) override;
+
+private:
+  void rebuild();
+
+  std::vector<FoundGame> m_games;
+
+private:
+  NetFindMenu(const NetFindMenu&) = delete;
+  NetFindMenu& operator=(const NetFindMenu&) = delete;
 };
 
 /** The lobby's actions, shown at the right of the lobby screen. */
@@ -107,7 +121,8 @@ public:
   void menu_action(MenuItem& item) override;
 
 private:
-  enum { MNID_CONTINUE = 1, MNID_LEAVE };
+  enum { MNID_CONTINUE = 1, MNID_SEND, MNID_LEAVE };
+  std::string m_chat;
 
 private:
   NetGameMenu(const NetGameMenu&) = delete;

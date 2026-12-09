@@ -61,6 +61,7 @@ struct LobbyStateMessage
   std::string level_path;  ///< PhysFS path, empty if none picked yet
   std::string level_title;
   uint32_t level_checksum = 0;
+  bool game_running = false; ///< Joiners wait for the next level
   std::vector<LobbyPeerState> peers;
 };
 
@@ -114,7 +115,15 @@ struct GameEndMessage
   std::string detail;
 };
 
+/** A machine left mid-game: from frame on, its players are gone. */
+struct PlayerDropMessage
+{
+  uint8_t peer_id = 0;
+  uint32_t frame = 0;
+};
+
 std::vector<uint8_t> encode(const LobbyStateMessage& msg);
+std::vector<uint8_t> encode(const PlayerDropMessage& msg);
 std::vector<uint8_t> encode(const ReadyMessage& msg);
 std::vector<uint8_t> encode(const StartMessage& msg);
 std::vector<uint8_t> encode(const InputMessage& msg);
@@ -129,5 +138,6 @@ std::optional<InputMessage> decode_input(const uint8_t* data, size_t size);
 std::optional<FrameMessage> decode_frame(const uint8_t* data, size_t size);
 std::optional<HashMessage> decode_hash(const uint8_t* data, size_t size);
 std::optional<GameEndMessage> decode_game_end(const uint8_t* data, size_t size);
+std::optional<PlayerDropMessage> decode_player_drop(const uint8_t* data, size_t size);
 
 } // namespace netplay

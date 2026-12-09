@@ -104,6 +104,7 @@ encode(const LobbyStateMessage& msg)
   w.str(msg.level_path);
   w.str(msg.level_title);
   w.u32(msg.level_checksum);
+  w.u8(msg.game_running ? 1 : 0);
   const size_t count = std::min<size_t>(msg.peers.size(), MAX_MACHINES);
   w.u8(static_cast<uint8_t>(count));
   for (size_t i = 0; i < count; ++i)
@@ -125,6 +126,7 @@ decode_lobby_state(const uint8_t* data, size_t size)
   msg.level_path = r->str(MAX_LEVEL_PATH_LENGTH);
   msg.level_title = sanitize_text(r->str(MAX_LEVEL_TITLE_LENGTH * 4), MAX_LEVEL_TITLE_LENGTH);
   msg.level_checksum = r->u32();
+  msg.game_running = r->u8() != 0;
   const uint8_t count = r->u8();
   if (count > MAX_MACHINES)
     return std::nullopt;
@@ -312,6 +314,28 @@ decode_game_end(const uint8_t* data, size_t size)
   msg.frame = r->u32();
   msg.detail = sanitize_text(r->str(MAX_CHAT_LENGTH * 4), MAX_CHAT_LENGTH);
   return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const PlayerDropMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::PLAYER_DROP));
+  w.u8(msg.peer_id);
+  w.u32(msg.frame);
+  return w.data();
+}
+
+std::optional<PlayerDropMessage>
+decode_player_drop(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::PLAYER_DROP);
+  if (!r)
+    return std::nullopt;
+  PlayerDropMessage msg;
+  msg.peer_id = r->u8();
+  msg.frame = r->u32();
+  return finish(*r, msg);
 }
 
 } // namespace netplay

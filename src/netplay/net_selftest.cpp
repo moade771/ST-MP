@@ -15,13 +15,16 @@
 
 #include "netplay/net_selftest.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <thread>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <sstream>
 #include <vector>
 
+#include "netplay/net_discovery.hpp"
 #include "netplay/net_messages.hpp"
 #include "netplay/net_protocol.hpp"
 #include "netplay/net_session.hpp"
@@ -358,6 +361,68 @@ test_sessions(Report& r)
           "clients are told when the host closes the session");
 }
 
+void
+test_discovery(Report& r)
+{
+  r.section("Finding games on the network");
+
+  HostAnnouncement info;
+  info.protocol_version = PROTOCOL_VERSION;
+  info.game_version = local_game_version();
+  info.host_name = "Finder Test Host";
+  info.game_port = 34742;
+  info.machines = 2;
+  info.max_machines = 8;
+  info.in_game = true;
+  info.level_title = "Some Level";
+  const auto bytes = encode_announcement(info);
+  const auto back = decode_announcement(bytes.data(), bytes.size());
+  r.check(back && back->host_name == info.host_name && back->game_port == 34742 && back->in_game &&
+          back->level_title == "Some Level" && back->machines == 2, "announcements round-trip");
+  const auto query = encode_discovery_query();
+  r.check(is_discovery_query(query.data(), query.size()) && !is_discovery_query(bytes.data(), bytes.size()),
+          "questions and answers are told apart");
+
+  if (!NetSession::is_available())
+    return;
+
+  DiscoveryResponder responder;
+  const bool listening = responder.start();
+  r.check(listening, "a host can listen for searches on UDP port " + std::to_string(DISCOVERY_PORT));
+  if (!listening)
+    return;
+
+  DiscoveryFinder finder;
+  r.check(finder.start(), "a joiner can start searching");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  bool found = false;
+  while (!found && std::chrono::steady_clock::now() < deadline)
+  {
+    responder.poll(info);
+    finder.poll();
+    for (const auto& game : finder.get_games())
+      if (game.info.host_name == info.host_name && game.info.game_port == info.game_port && game.compatible)
+        found = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  r.check(found, "a search on this computer finds the host");
+  for (const auto& game : finder.get_games())
+    if (game.info.host_name == info.host_name)
+      r.note("found at " + game.address + ":" + std::to_string(game.info.game_port));
+
+  responder.stop();
+  const auto forget = std::chrono::steady_clock::now() + std::chrono::seconds(7);
+  bool forgotten = false;
+  while (!forgotten && std::chrono::steady_clock::now() < forget)
+  {
+    finder.poll();
+    forgotten = std::none_of(finder.get_games().begin(), finder.get_games().end(),
+                             [&](const FoundGame& g) { return g.info.host_name == info.host_name; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  r.check(forgotten, "a host that stops hosting drops off the list");
+}
+
 } // namespace
 
 int
@@ -366,6 +431,7 @@ run_net_selftest(const std::string& result_path)
   Report report;
   test_protocol(report);
   test_sessions(report);
+  test_discovery(report);
 
   const std::string text = report.text();
   std::cout << text << std::flush;

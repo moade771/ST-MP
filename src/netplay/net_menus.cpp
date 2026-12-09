@@ -26,6 +26,7 @@
 #include "gui/menu_manager.hpp"
 #include "netplay/net_game.hpp"
 #include "netplay/net_lobby_screen.hpp"
+#include "supertux/gameconfig.hpp"
 #include "supertux/globals.hpp"
 #include "supertux/level_parser.hpp"
 #include "supertux/levelset.hpp"
@@ -39,9 +40,6 @@
 
 namespace netplay {
 
-std::string NetMenu::s_name = "Player";
-std::string NetMenu::s_address = "127.0.0.1";
-int NetMenu::s_port = DEFAULT_PORT;
 
 namespace {
 
@@ -69,18 +67,19 @@ NetMenu::NetMenu()
   add_label("LAN Multiplayer");
   add_hl();
 
-  add_textfield("Your name", &s_name);
-  add_textfield("Host address", &s_address)
+  add_textfield("Your name", &g_config->netplay_name);
+  add_textfield("Host address", &g_config->netplay_address)
     .set_help("The IP address of the computer hosting the game (only needed to join)");
-  add_intfield("Port", &s_port, -1, true);
+  add_intfield("Port", &g_config->netplay_port, -1, true);
 
   const int local = InputManager::current() ? InputManager::current()->get_num_users() : 1;
   add_inactive("Players on this computer: " + std::to_string(local));
 
   add_hl();
+  add_entry(MNID_FIND, "Find games on this network");
   add_entry(MNID_HOST, "Host a game")
     .set_help("Others on your network join with this computer's IP address");
-  add_entry(MNID_JOIN, "Join a game");
+  add_entry(MNID_JOIN, "Join by address");
   add_hl();
   add_back("Back");
 }
@@ -97,18 +96,91 @@ NetMenu::menu_action(MenuItem& item)
   switch (item.get_id())
   {
     case MNID_HOST:
-      NetGame::get().host(valid_port(s_port), s_name);
+      g_config->save(); // Remember what was typed.
+      NetGame::get().host(valid_port(g_config->netplay_port), g_config->netplay_name);
       open_lobby();
       break;
 
     case MNID_JOIN:
-      NetGame::get().join(s_address, valid_port(s_port), s_name);
+      g_config->save();
+      NetGame::get().join(g_config->netplay_address, valid_port(g_config->netplay_port), g_config->netplay_name);
       open_lobby();
+      break;
+
+    case MNID_FIND:
+      MenuManager::instance().push_menu(std::make_unique<NetFindMenu>());
       break;
 
     default:
       break;
   }
+}
+
+// --------------------------------------------------------- NetFindMenu
+
+NetFindMenu::NetFindMenu() :
+  m_games()
+{
+  NetGame::get().start_search();
+  NetGame::get().set_search_listener([this] { rebuild(); });
+  rebuild();
+}
+
+NetFindMenu::~NetFindMenu()
+{
+  NetGame::get().set_search_listener({});
+  NetGame::get().stop_search();
+}
+
+void
+NetFindMenu::rebuild()
+{
+  const int active = get_active_item();
+  m_games = NetGame::get().get_found_games();
+
+  clear();
+  add_label("Games on this network");
+  add_hl();
+  if (m_games.empty())
+    add_inactive("Looking for games...");
+
+  for (size_t i = 0; i < m_games.size(); ++i)
+  {
+    const FoundGame& game = m_games[i];
+    std::string text = game.info.host_name + "  (" + std::to_string(game.info.machines) + "/" +
+                       std::to_string(game.info.max_machines) + ")";
+    if (!game.compatible)
+    {
+      add_inactive(text + " - different game version");
+      continue;
+    }
+    if (game.info.in_game)
+      text += " - playing, you join the next level";
+    else if (!game.info.level_title.empty())
+      text += " - " + game.info.level_title;
+    add_entry(static_cast<int>(i), text).set_help(game.address + ":" + std::to_string(game.info.game_port));
+  }
+
+  add_hl();
+  add_back("Back");
+
+  if (active >= 0 && active < static_cast<int>(m_items.size()))
+    set_active_item(active);
+  on_window_resize();
+}
+
+void
+NetFindMenu::menu_action(MenuItem& item)
+{
+  const int id = item.get_id();
+  if (id < 0 || id >= static_cast<int>(m_games.size()))
+    return;
+  const FoundGame game = m_games[static_cast<size_t>(id)];
+  g_config->netplay_address = game.address;
+  g_config->netplay_port = game.info.game_port;
+  g_config->save();
+  NetGame::get().join(game.address, game.info.game_port, g_config->netplay_name);
+  open_lobby();
 }
 
 // -------------------------------------------------------- NetLobbyMenu
@@ -325,10 +397,14 @@ NetGameMenu::NetGameMenu()
   add_hl();
   add_inactive("The game keeps running for everyone.");
   add_entry(MNID_CONTINUE, "Continue");
+  add_hl();
+  add_textfield("Chat", &m_chat);
+  add_entry(MNID_SEND, "Send message");
+  add_hl();
   if (NetGame::get().is_host())
     add_entry(MNID_LEAVE, "Stop the game (everyone returns to the lobby)");
   else
-    add_entry(MNID_LEAVE, "Leave the game");
+    add_entry(MNID_LEAVE, "Leave the game (the others play on)");
 }
 
 void
@@ -337,6 +413,15 @@ NetGameMenu::menu_action(MenuItem& item)
   switch (item.get_id())
   {
     case MNID_CONTINUE:
+      MenuManager::instance().clear_menu_stack();
+      break;
+
+    case MNID_SEND:
+      if (!m_chat.empty())
+      {
+        NetGame::get().send_chat(m_chat);
+        m_chat.clear();
+      }
       MenuManager::instance().clear_menu_stack();
       break;
 

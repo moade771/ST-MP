@@ -22,8 +22,14 @@
 
 #include "object/magicblock.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 #include "editor/editor.hpp"
+#include "netplay/sync_mode.hpp"
+#include "object/ambient_light.hpp"
 #include "object/camera.hpp"
+#include "object/lantern.hpp"
 #include "sprite/sprite.hpp"
 #include "supertux/constants.hpp"
 #include "supertux/flip_level_transformer.hpp"
@@ -39,6 +45,51 @@ const float ALPHA_SOLID = 0.7f;
 const float ALPHA_NONSOLID = 0.3f;
 const float MIN_SOLIDTIME = 1.0f;
 const float SWITCH_DELAY = 0.0f; /**< seconds to wait for stable conditions until switching solidity */
+
+/** Opacity of the lightmap_light texture every 16 pixels from its center
+    (out to its 256 pixel radius), measured from the image. */
+const float LIGHT_FALLOFF[] = {
+  1.000f, 1.000f, 1.000f, 1.000f, 1.000f, 0.992f, 0.933f, 0.824f, 0.698f,
+  0.580f, 0.447f, 0.322f, 0.216f, 0.122f, 0.063f, 0.027f, 0.012f
+};
+
+float
+light_falloff(float distance)
+{
+  const float steps = distance / 16.0f;
+  const int n = static_cast<int>(sizeof(LIGHT_FALLOFF) / sizeof(LIGHT_FALLOFF[0]));
+  if (steps >= static_cast<float>(n - 1))
+    return 0.0f;
+  const int i = static_cast<int>(steps);
+  const float t = steps - static_cast<float>(i);
+  return LIGHT_FALLOFF[i] * (1.0f - t) + LIGHT_FALLOFF[i + 1] * t;
+}
+
+/** In sync mode the light is worked out from the level instead of read back
+    from the drawn lightmap, whose answer depends on the graphics card and
+    on when frames are drawn. It counts the ambient light and lanterns, the
+    light sources magic blocks are made for. */
+Color
+simulated_light_at(const Vector& pos)
+{
+  Color light(0.0f, 0.0f, 0.0f);
+  for (const auto& ambient : Sector::get().get_objects_by_type<AmbientLight>())
+    light = ambient.get_ambient_light();
+
+  for (const auto& lantern : Sector::get().get_objects_by_type<Lantern>())
+  {
+    const Vector d = lantern.get_bbox().get_middle() - pos;
+    const float strength = light_falloff(std::sqrt(d.x * d.x + d.y * d.y));
+    const Color c = lantern.get_color();
+    light.red += c.red * strength;
+    light.green += c.green * strength;
+    light.blue += c.blue * strength;
+  }
+  light.red = std::min(1.0f, light.red);
+  light.green = std::min(1.0f, light.green);
+  light.blue = std::min(1.0f, light.blue);
+  return light;
+}
 
 } // namespace
 
@@ -132,6 +183,9 @@ MagicBlock::update(float dt_sec)
     return;
   }
 
+  if (netplay::is_sync_mode())
+    *m_light = simulated_light_at(m_center);
+
   bool lighting_ok;
   if (m_black) {
     lighting_ok = (m_light->red >= m_trigger_red ||
@@ -187,8 +241,10 @@ MagicBlock::update(float dt_sec)
 void
 MagicBlock::draw(DrawingContext& context)
 {
-  // Ask for update about lightmap at center of this block
-  context.light().get_pixel(m_center, m_light);
+  // Ask for update about lightmap at center of this block (in sync mode,
+  // update() works the light out itself).
+  if (!netplay::is_sync_mode())
+    context.light().get_pixel(m_center, m_light);
 
   MovingSprite::draw(context);
   context.color().draw_filled_rect(m_col.m_bbox, m_color, m_layer);

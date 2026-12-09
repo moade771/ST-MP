@@ -197,6 +197,10 @@ NetLobbyScreen::draw(Compositor& compositor)
     else if (game.is_host())
       context.color().draw_text(Resources::small_font, "Everyone is ready: start the game!", Vector(left, y),
                                 ALIGN_LEFT, LAYER_GUI, GOOD_COLOR);
+    else if (game.is_host_in_game())
+      context.color().draw_text(Resources::small_font,
+                                "The others are playing this level. You join them when the next one starts.",
+                                Vector(left, y), ALIGN_LEFT, LAYER_GUI, GOOD_COLOR);
     else if (!game.is_ready() && !game.get_level_path().empty())
       context.color().draw_text(Resources::small_font, "Tick \"Ready\" when you are.", Vector(left, y), ALIGN_LEFT,
                                 LAYER_GUI, DIM_COLOR);

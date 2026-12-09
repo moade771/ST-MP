@@ -33,6 +33,7 @@
 #endif
 
 #include "netplay/net_session.hpp"
+#include "netplay/enet_init.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -44,6 +45,26 @@ namespace netplay {
 #ifdef HAVE_ENET
 
 namespace {
+int s_enet_users = 0;
+} // namespace
+
+bool
+enet_acquire()
+{
+  if (s_enet_users == 0 && enet_initialize() != 0)
+    return false;
+  ++s_enet_users;
+  return true;
+}
+
+void
+enet_release()
+{
+  if (s_enet_users > 0 && --s_enet_users == 0)
+    enet_deinitialize();
+}
+
+namespace {
 
 /** A joiner has this long to send a valid HELLO before being dropped. */
 constexpr auto HELLO_TIMEOUT = std::chrono::seconds(5);
@@ -53,23 +74,18 @@ constexpr auto HELLO_TIMEOUT = std::chrono::seconds(5);
     (5.5 s for a first load measured here), so this must be well above that. */
 constexpr enet_uint32 SESSION_TIMEOUT_MIN_MS = 20000;
 constexpr enet_uint32 SESSION_TIMEOUT_MAX_MS = 40000;
-
-int s_enet_users = 0;
-
-bool
-acquire_enet()
-{
-  if (s_enet_users == 0 && enet_initialize() != 0)
-    return false;
-  ++s_enet_users;
-  return true;
-}
+/** While a level loads (see NetSession::set_patient): loading took up to 60 s
+    on a busy machine here. */
+constexpr enet_uint32 PATIENT_TIMEOUT_MIN_MS = 120000;
+constexpr enet_uint32 PATIENT_TIMEOUT_MAX_MS = 180000;
 
 void
-release_enet()
+apply_session_timeout(ENetPeer* peer, bool patient)
 {
-  if (s_enet_users > 0 && --s_enet_users == 0)
-    enet_deinitialize();
+  if (patient)
+    enet_peer_timeout(peer, 0, PATIENT_TIMEOUT_MIN_MS, PATIENT_TIMEOUT_MAX_MS);
+  else
+    enet_peer_timeout(peer, 0, SESSION_TIMEOUT_MIN_MS, SESSION_TIMEOUT_MAX_MS);
 }
 
 void
@@ -127,6 +143,7 @@ struct NetSession::Impl
 
   ENetHost* host = nullptr;
   ENetPeer* server = nullptr; ///< Client: our connection to the host
+  bool patient = false;       ///< Long timeouts (see set_patient)
   bool enet_acquired = false;
 
   PeerInfo self;
@@ -377,7 +394,7 @@ struct NetSession::Impl
             self = *me; // The host may have renamed us.
           state = State::CONNECTED;
           if (server)
-            enet_peer_timeout(server, 0, SESSION_TIMEOUT_MIN_MS, SESSION_TIMEOUT_MAX_MS);
+            apply_session_timeout(server, patient);
           log_warning << "Netplay: joined as peer " << static_cast<int>(self.id)
                       << " (" << peers.size() << " machine(s) present)" << std::endl;
           events.push_back({ Event::Type::CONNECTED, self.id, self.name });
@@ -452,7 +469,7 @@ struct NetSession::Impl
       case ENET_EVENT_TYPE_CONNECT:
         if (role == Role::HOST)
         {
-          enet_peer_timeout(event.peer, 0, SESSION_TIMEOUT_MIN_MS, SESSION_TIMEOUT_MAX_MS);
+          apply_session_timeout(event.peer, patient);
           Remote r;
           r.peer = event.peer;
           r.connected_at = std::chrono::steady_clock::now();
@@ -500,7 +517,7 @@ struct NetSession::Impl
     remotes.clear();
     if (enet_acquired)
     {
-      release_enet();
+      enet_release();
       enet_acquired = false;
     }
   }
@@ -516,7 +533,7 @@ struct NetSession::Impl
     self.name = sanitize_text(name, MAX_NAME_LENGTH);
     self.local_players = static_cast<uint8_t>(std::clamp(local_players, 1, 8));
 
-    if (!acquire_enet())
+    if (!enet_acquire())
     {
       fail("Could not start networking");
       return false;
@@ -701,9 +718,32 @@ NetSession::broadcast(Channel channel, const std::vector<uint8_t>& data)
 }
 
 void
+NetSession::flush()
+{
+  Impl& d = *m_impl;
+  if (d.host)
+    enet_host_flush(d.host);
+}
+
+void
 NetSession::set_accepting_joins(bool accepting)
 {
   m_impl->accepting_joins = accepting;
+}
+
+void
+NetSession::set_patient(bool patient)
+{
+  Impl& d = *m_impl;
+  d.patient = patient;
+  if (!d.host)
+    return;
+  for (size_t i = 0; i < d.host->peerCount; ++i)
+  {
+    ENetPeer* peer = &d.host->peers[i];
+    if (peer->state == ENET_PEER_STATE_CONNECTED)
+      apply_session_timeout(peer, patient);
+  }
 }
 
 void
@@ -807,7 +847,9 @@ void NetSession::send_chat(const std::string&) {}
 void NetSession::send_to_host(Channel, const std::vector<uint8_t>&) {}
 void NetSession::send_to(uint8_t, Channel, const std::vector<uint8_t>&) {}
 void NetSession::broadcast(Channel, const std::vector<uint8_t>&) {}
+void NetSession::flush() {}
 void NetSession::set_accepting_joins(bool) {}
+void NetSession::set_patient(bool) {}
 void NetSession::close() {}
 NetSession::Role NetSession::get_role() const { return Role::NONE; }
 NetSession::State NetSession::get_state() const { return State::FAILED; }

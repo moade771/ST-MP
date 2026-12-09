@@ -107,8 +107,15 @@ public:
   /** Host: sends a lobby/game message to every client. */
   void broadcast(Channel channel, const std::vector<uint8_t>& data);
 
+  /** Sends queued packets now. poll() also flushes every frame, but a caller
+      that is about to block (level loading) needs them on the wire first. */
+  void flush();
+
   /** Host: whether new machines may join (false while a game is played). */
   void set_accepting_joins(bool accepting);
+  /** Wait much longer before counting a silent machine as gone: levels
+      load without servicing the network. */
+  void set_patient(bool patient);
 
   /** Leaves the session, telling the others. */
   void close();
