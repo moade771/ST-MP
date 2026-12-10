@@ -159,9 +159,51 @@ GameSession::reset_level()
   m_data_table.clear();
 }
 
-void
+bool
+GameSession::get_join_spawn_position(Vector& position) const
+{
+  if (!m_currentsector)
+    return false;
+
+  const std::string& sector_name = m_currentsector->get_name();
+  const SpawnPoint* checkpoint = m_activated_checkpoint;
+  if (checkpoint && checkpoint->sector == sector_name)
+  {
+    position = checkpoint->spawnpoint.empty()
+      ? checkpoint->position
+      : m_currentsector->get_spawn_point_position(checkpoint->spawnpoint);
+    return true;
+  }
+
+  if (!m_spawnpoints.empty())
+  {
+    const SpawnPoint& last = m_spawnpoints.back();
+    if (last.sector == sector_name)
+    {
+      position = last.spawnpoint.empty()
+        ? last.position
+        : m_currentsector->get_spawn_point_position(last.spawnpoint);
+      return true;
+    }
+  }
+
+  for (const Player* player : m_currentsector->get_players())
+  {
+    if (player->is_alive())
+    {
+      position = player->get_pos();
+      return true;
+    }
+  }
+  return false;
+}
+
+Player*
 GameSession::on_player_added(int id)
 {
+  if (!m_currentsector)
+    return nullptr;
+
   PlayerStatus* player_status;
   if (m_savegame)
   {
@@ -180,6 +222,7 @@ GameSession::on_player_added(int id)
   auto& player = m_currentsector->add<Player>(*player_status, "Tux" + std::to_string(id + 1), id);
 
   player.multiplayer_prepare_spawn();
+  return &player;
 }
 
 bool
@@ -609,8 +652,10 @@ GameSession::update(float dt_sec, const Controller& controller)
   if (netplay::NetGame::get().in_game())
   {
     // LAN game: Escape opens a menu on this machine only; the game can't
-    // pause or skip ahead, since the other machines keep playing.
-    if (controller.pressed_any(Control::ESCAPE, Control::START) && !MenuManager::instance().is_active())
+    // pause or skip ahead, since the other machines keep playing. While
+    // catching up, there is nothing to show: the replay must not be stopped.
+    if (!netplay::NetGame::get().is_catching_up() &&
+        controller.pressed_any(Control::ESCAPE, Control::START) && !MenuManager::instance().is_active())
       MenuManager::instance().set_menu(std::make_unique<netplay::NetGameMenu>());
   }
   else if (controller.pressed_any(Control::ESCAPE, Control::START))

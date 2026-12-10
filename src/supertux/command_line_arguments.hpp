@@ -94,6 +94,7 @@ public:
   std::optional<std::string> netplay_level;
   std::optional<int> netplay_start_when;
   bool netplay_auto_ready;
+  bool netplay_auto_join;
   bool netplay_bot;
   std::optional<int> netplay_frames;
   std::optional<int> netplay_pause_at;

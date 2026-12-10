@@ -26,10 +26,13 @@
 #include "control/input_manager.hpp"
 #include "gui/menu_manager.hpp"
 #include "math/random.hpp"
+#include "math/vector.hpp"
 #include "object/camera.hpp"
 #include "object/player.hpp"
 #include "netplay/state_hash.hpp"
 #include "netplay/sync_mode.hpp"
+#include "squirrel/squirrel_virtual_machine.hpp"
+#include "supertux/constants.hpp"
 #include "supertux/game_session.hpp"
 #include "supertux/globals.hpp"
 #include "supertux/level_parser.hpp"
@@ -133,7 +136,9 @@ NetGame::NetGame() :
   m_lobby(),
   m_ready(false),
   m_host_in_game(false),
+  m_join_requested(false),
   m_local_level_status(LevelStatus::UNKNOWN),
+  m_start(),
   m_slots(),
   m_player_coins(),
   m_total_players(0),
@@ -143,7 +148,10 @@ NetGame::NetGame() :
   m_frame(0),
   m_dropped(),
   m_frames(),
+  m_history(),
   m_pending_inputs(),
+  m_game_joins(),
+  m_reconnect_coins(),
   m_hashes(),
   m_peer_hashes(),
   m_hashes_compared(0),
@@ -155,10 +163,34 @@ NetGame::NetGame() :
   m_stalled(false),
   m_stall_start(),
   m_paused(false),
+  m_pause_detail(),
   m_saw_pause(false),
   m_automation_pause_done(false),
   m_automation_pause_until(),
   m_game_was_ended(false),
+  m_queued_join_peer(),
+  m_catchup_active(false),
+  m_catchup_replaying(false),
+  m_catchup_ready_sent(false),
+  m_catchup_paused_by_us(false),
+  m_catchup_peer(0),
+  m_catchup_name(),
+  m_catchup_target(0),
+  m_catchup_progress(0),
+  m_catchup_hash(0),
+  m_catchup_started_at(),
+  m_catchup_status_at(),
+  m_catchup_inputs(),
+  m_catchup_joins(),
+  m_catchup_join_index(0),
+  m_catchup_coins(),
+  m_pending_slot_add(),
+  m_slot_acks(),
+  m_slot_ack_started_at(),
+  m_join_status_name(),
+  m_join_status_progress(0),
+  m_join_status_target(0),
+  m_join_status_active(false),
   m_bot_rng(),
   m_bot_held(),
   m_bot_timer(),
@@ -269,9 +301,19 @@ NetGame::reset_lobby()
   m_level_checksum = 0;
   m_lobby.clear();
   m_ready = false;
+  m_host_in_game = false;
+  m_join_requested = false;
   m_local_level_status = LevelStatus::UNKNOWN;
   m_notice.clear();
   m_log.clear();
+  m_pause_detail.clear();
+  clear_catch_up_state();
+  m_pending_slot_add.reset();
+  m_slot_acks.clear();
+  m_join_status_name.clear();
+  m_join_status_progress = 0;
+  m_join_status_target = 0;
+  m_join_status_active = false;
   touch();
 }
 
@@ -382,6 +424,28 @@ NetGame::set_ready(bool ready)
   msg.level_checksum = m_level_checksum;
   m_session->send_to_host(CHANNEL_CONTROL, encode(msg));
   touch();
+}
+
+bool
+NetGame::request_join_game()
+{
+  if (is_host() || !is_connected() || m_phase != Phase::LOBBY ||
+      !m_host_in_game || m_join_requested)
+    return false;
+  if (m_local_level_status != LevelStatus::OK)
+  {
+    add_log(m_level_path.empty() ? "The host has not picked a level yet."
+                                 : "You can't join: this machine " +
+                                   level_status_to_string(m_local_level_status) + ".");
+    return false;
+  }
+
+  m_join_requested = true;
+  m_session->send_to_host(CHANNEL_CONTROL, encode(JoinGameMessage{}));
+  m_session->flush();
+  add_log("Asking the host to join the running game...");
+  touch();
+  return true;
 }
 
 bool
@@ -533,6 +597,50 @@ NetGame::pump()
   }
 
   run_automation();
+
+  // Periodic catch-up status broadcast keeps the paused clients informed.
+  if (is_host() && m_catchup_active)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_catchup_status_at >= std::chrono::seconds(1))
+    {
+      host_broadcast_catch_up_status(true);
+      m_catchup_status_at = now;
+    }
+    if (now - m_catchup_started_at >= std::chrono::minutes(3))
+      host_cancel_catch_up("The joining player took too long.");
+  }
+
+  // A machine that never acknowledged the scheduled addition would leave
+  // everyone paused forever.
+  if (is_host() && m_pending_slot_add && !m_slot_acks.empty() &&
+      std::chrono::steady_clock::now() - m_slot_ack_started_at >= std::chrono::seconds(20))
+  {
+    cancel_pending_slot_add(m_pending_slot_add->frame, m_pending_slot_add->peer_id,
+                            "timed out waiting for everyone to get ready.", true);
+  }
+
+  // Joining machine: replay the running game one frame at a time.
+  if (m_phase == Phase::CATCHING_UP && m_catchup_replaying)
+    run_catch_up();
+
+  // Every machine: apply a scheduled slot addition at its exact frame.
+  if (m_pending_slot_add && m_frame >= m_pending_slot_add->frame)
+    apply_pending_slot_add();
+  // Host: once every machine acknowledged the schedule, resume the game.
+  if (is_host() && m_pending_slot_add && m_catchup_active && m_slot_acks.empty())
+  {
+    m_catchup_active = false;
+    if (m_catchup_paused_by_us)
+      set_paused(false);
+    m_catchup_paused_by_us = false;
+    m_catchup_peer = 0;
+    m_catchup_name.clear();
+    m_session->set_patient(false);
+    host_broadcast_catch_up_status(false);
+    add_log("Everyone is ready. The new player appears shortly.");
+    touch();
+  }
 }
 
 void
@@ -551,6 +659,8 @@ NetGame::handle_event(const NetSession::Event& event)
       {
         m_lobby[event.peer_id] = LobbyPeerState{ event.peer_id, false, LevelStatus::UNKNOWN };
         host_broadcast_lobby();
+        if (in_game())
+          add_log(event.text + " can join the running game from the lobby menu.");
       }
       break;
 
@@ -559,6 +669,15 @@ NetGame::handle_event(const NetSession::Event& event)
       if (is_host())
       {
         m_lobby.erase(event.peer_id);
+        if (m_queued_join_peer && *m_queued_join_peer == event.peer_id)
+          m_queued_join_peer.reset();
+        if (m_catchup_active && m_catchup_peer == event.peer_id)
+          host_cancel_catch_up(event.text + " left while joining.");
+        if (m_pending_slot_add && m_pending_slot_add->peer_id == event.peer_id &&
+            m_frame < m_pending_slot_add->frame)
+          cancel_pending_slot_add(m_pending_slot_add->frame, event.peer_id,
+                                  event.text + " left before joining.", false);
+        m_slot_acks.erase(event.peer_id);
         if (in_game())
           host_drop_machine(event.peer_id, event.text);
         host_broadcast_lobby();
@@ -623,6 +742,67 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
             host_check_hash(from, msg->frame, msg->hash);
         break;
 
+      case MessageType::JOIN_GAME:
+        if (decode_join_game(data.data(), data.size()))
+        {
+          auto deny = [&](const std::string& why) {
+            JoinDeniedMessage denied;
+            denied.reason = why;
+            m_session->send_to(from, CHANNEL_CONTROL, encode(denied));
+            m_session->flush();
+          };
+          if (!m_lobby.count(from) || has_slot(from))
+            deny("You are already in this game.");
+          else if (m_queued_join_peer && *m_queued_join_peer == from)
+            deny("The host already knows you want to join.");
+          else if (m_catchup_active || m_pending_slot_add)
+            deny("Another player is joining right now. Try again in a moment.");
+          else if (m_phase == Phase::STARTING)
+          {
+            m_queued_join_peer = from;
+            add_log(peer_name(from) + " will join when the level starts.");
+          }
+          else if (m_phase == Phase::PLAYING)
+            start_catch_up(from);
+          else
+            deny("The game is not running right now.");
+        }
+        break;
+
+      case MessageType::CATCHUP_PROGRESS:
+        if (auto msg = decode_catchup_progress(data.data(), data.size()))
+          if (m_catchup_active && from == m_catchup_peer)
+          {
+            m_catchup_progress = std::min(msg->frame, m_catchup_target);
+            touch();
+          }
+        break;
+
+      case MessageType::CATCHUP_READY:
+        if (m_catchup_active && from == m_catchup_peer &&
+            m_phase == Phase::PLAYING)
+        {
+          add_log(m_catchup_name + " caught up. Adding them to the game...");
+          schedule_slot_add(from);
+        }
+        break;
+
+      case MessageType::CATCHUP_FAILED:
+        if (auto msg = decode_catchup_failed(data.data(), data.size()))
+          if (from == m_catchup_peer)
+            host_cancel_catch_up(m_catchup_name + " could not catch up: " + msg->reason);
+        break;
+
+      case MessageType::SLOT_ADD_ACK:
+        if (auto msg = decode_slot_add_ack(data.data(), data.size()))
+          if (m_pending_slot_add &&
+              msg->frame == m_pending_slot_add->frame &&
+              msg->peer_id == m_pending_slot_add->peer_id)
+          {
+            m_slot_acks.erase(from);
+          }
+        break;
+
       default:
         break; // Host-only messages coming from a client: ignore.
     }
@@ -648,6 +828,8 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
         const auto self = m_lobby.find(m_session->get_local_id());
         if (self != m_lobby.end())
           m_ready = self->second.ready;
+        if (!m_host_in_game)
+          m_join_requested = false;
         if (level_changed && m_phase == Phase::LOBBY)
           client_answer_level();
         touch();
@@ -660,10 +842,104 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
           begin_game(*msg);
       break;
 
+    case MessageType::CATCHUP_BEGIN:
+      if (auto msg = decode_catchup_begin(data.data(), data.size()))
+        if (m_phase == Phase::LOBBY)
+          begin_catch_up(*msg);
+      break;
+
+    case MessageType::CATCHUP_DATA:
+      if (auto msg = decode_catchup_data(data.data(), data.size()))
+        if (m_phase == Phase::CATCHING_UP)
+        {
+          for (size_t i = 0; i < msg->frames.size(); ++i)
+          {
+            const uint32_t frame = msg->start_frame + static_cast<uint32_t>(i);
+            if (frame < m_catchup_target && frame >= m_frame)
+              m_catchup_inputs.emplace(frame, std::move(msg->frames[i]));
+          }
+        }
+      break;
+
+    case MessageType::CATCHUP_STATUS:
+      if (auto msg = decode_catchup_status(data.data(), data.size()))
+      {
+        m_join_status_name = msg->name;
+        m_join_status_progress = msg->progress;
+        m_join_status_target = msg->target;
+        m_join_status_active = msg->active;
+        touch();
+      }
+      break;
+
+    case MessageType::JOIN_DENIED:
+      if (auto msg = decode_join_denied(data.data(), data.size()))
+      {
+        m_join_requested = false;
+        add_log("Could not join the running game: " + msg->reason);
+      }
+      break;
+
+    case MessageType::SLOT_ADD:
+      if (auto msg = decode_slot_add(data.data(), data.size()))
+      {
+        if (msg->peer_id == m_session->get_local_id())
+        {
+          m_phase = Phase::PLAYING;
+          m_paused = true;
+          m_pause_detail = "Joining the game...";
+          m_catchup_replaying = false;
+          m_catchup_active = false;
+          m_catchup_inputs.clear();
+          m_join_requested = false;
+          m_join_status_active = false;
+        }
+        m_pending_slot_add = *msg;
+        SlotAddAckMessage ack;
+        ack.frame = msg->frame;
+        ack.peer_id = msg->peer_id;
+        m_session->send_to_host(CHANNEL_CONTROL, encode(ack));
+        m_session->flush();
+        add_log(peer_name(msg->peer_id) + " will join at frame " +
+                std::to_string(msg->frame) + ".");
+        touch();
+      }
+      break;
+
+    case MessageType::SLOT_CANCEL:
+      if (auto msg = decode_slot_cancel(data.data(), data.size()))
+        if (m_pending_slot_add &&
+            msg->frame == m_pending_slot_add->frame &&
+            msg->peer_id == m_pending_slot_add->peer_id)
+        {
+          const bool self = msg->peer_id == m_session->get_local_id();
+          m_pending_slot_add.reset();
+          add_log("The player's join was cancelled.");
+          if (self)
+            end_game("Joining the running game was cancelled.");
+          touch();
+        }
+      break;
+
+    case MessageType::CATCHUP_FAILED:
+      if (auto msg = decode_catchup_failed(data.data(), data.size()))
+      {
+        add_log("Could not join the running game: " + msg->reason);
+        if (in_game())
+          leave();
+      }
+      break;
+
     case MessageType::FRAME:
       if (auto msg = decode_frame(data.data(), data.size()))
-        if (in_game() && static_cast<int>(msg->masks.size()) == m_total_players && msg->frame >= m_frame)
+      {
+        int expected = m_total_players;
+        if (m_pending_slot_add && msg->frame >= m_pending_slot_add->frame)
+          expected += m_pending_slot_add->local_players;
+        if (in_game() && static_cast<int>(msg->masks.size()) == expected &&
+            msg->frame >= m_frame)
           m_frames[msg->frame] = msg->masks;
+      }
       break;
 
     case MessageType::PLAYER_DROP:
@@ -680,9 +956,13 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
         if (in_game() && m_paused != msg->paused)
         {
           m_paused = msg->paused;
+          m_pause_detail = m_paused ? msg->detail : "";
           if (m_paused)
             m_saw_pause = true;
-          add_log(msg->paused ? "The host paused the game." : "The host resumed the game.");
+          if (m_paused && !msg->detail.empty())
+            add_log("The host paused the game: " + msg->detail);
+          else
+            add_log(msg->paused ? "The host paused the game." : "The host resumed the game.");
         }
       break;
 
@@ -706,7 +986,8 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
 // ---------------------------------------------------------------- game
 
 void
-NetGame::begin_game(const StartMessage& start)
+NetGame::begin_game(const StartMessage& start, bool catch_up,
+                    uint32_t catch_up_target, uint64_t catch_up_hash)
 {
   InputManager* input = InputManager::current();
   if (!input || !ScreenManager::current())
@@ -715,8 +996,10 @@ NetGame::begin_game(const StartMessage& start)
   const uint8_t self = m_session->get_local_id();
   int base = 0;
   int count = -1;
+  int original_players = 0;
   for (const auto& slot : start.slots)
   {
+    original_players += slot.local_players;
     if (slot.peer_id == self)
     {
       count = slot.local_players;
@@ -726,17 +1009,31 @@ NetGame::begin_game(const StartMessage& start)
   }
   if (count < 0)
   {
-    add_log("The host started a game without us.");
-    return;
+    if (!catch_up)
+    {
+      add_log("The host started a game without us.");
+      return;
+    }
+    // A joiner is not in the original roster: replay it as an observer.
+    base = original_players;
+    count = 0;
   }
   if (!is_host() && check_level(start.level_path, start.level_checksum) != LevelStatus::OK)
   {
     add_log("Can't play: this machine " +
             level_status_to_string(check_level(start.level_path, start.level_checksum)) + ".");
+    if (catch_up)
+    {
+      CatchUpFailedMessage failed;
+      failed.reason = "this machine does not have the same level";
+      m_session->send_to_host(CHANNEL_CONTROL, encode(failed));
+      m_session->flush();
+    }
     leave();
     return;
   }
 
+  m_start = start;
   m_slots = start.slots;
   m_total_players = 0;
   for (const auto& slot : m_slots)
@@ -747,23 +1044,51 @@ NetGame::begin_game(const StartMessage& start)
   m_input_delay = start.input_delay;
   m_frame = 0;
   m_frames.clear();
+  m_history.clear();
   m_dropped.clear();
   m_pending_inputs.clear();
+  m_game_joins.clear();
+  m_reconnect_coins.clear();
   m_hashes.clear();
   m_peer_hashes.clear();
   m_hashes_compared = 0;
   m_stalled = false;
   m_paused = false;
+  m_pause_detail.clear();
   m_saw_pause = false;
   m_automation_pause_done = false;
   m_game_was_ended = false;
   m_notice.clear();
   m_automation_finishing = false;
   m_result_written = false;
+  m_queued_join_peer.reset();
+  m_pending_slot_add.reset();
+  m_slot_acks.clear();
+  m_join_status_name.clear();
+  m_join_status_progress = 0;
+  m_join_status_target = catch_up_target;
+  m_join_status_active = false;
+  m_catchup_active = false;
+  m_catchup_replaying = catch_up;
+  m_catchup_ready_sent = false;
+  m_catchup_paused_by_us = false;
+  m_catchup_peer = 0;
+  m_catchup_name.clear();
+  m_catchup_target = catch_up_target;
+  m_catchup_progress = 0;
+  m_catchup_hash = catch_up_hash;
+  m_catchup_inputs.clear();
+  m_catchup_joins.clear();
+  m_catchup_join_index = 0;
+  m_catchup_coins.clear();
 
   // The first frames have no inputs yet: nobody pressed anything.
   for (uint32_t f = 0; f < m_input_delay; ++f)
+  {
     m_frames[f] = std::vector<uint32_t>(static_cast<size_t>(m_total_players), 0);
+    if (is_host())
+      m_history[f] = m_frames[f];
+  }
 
   m_bot_rng.seed(12345u + self);
   m_bot_held.assign(static_cast<size_t>(m_local_count), 0);
@@ -826,8 +1151,17 @@ NetGame::begin_game(const StartMessage& start)
   }
 
 
-  m_phase = Phase::STARTING;
-  add_log("Game started with " + std::to_string(m_total_players) + " player(s).");
+  if (catch_up)
+  {
+    m_phase = Phase::CATCHING_UP;
+    add_log("Joining a game in progress: replaying " +
+            std::to_string(m_catchup_target) + " frame(s).");
+  }
+  else
+  {
+    m_phase = Phase::STARTING;
+    add_log("Game started with " + std::to_string(m_total_players) + " player(s).");
+  }
 }
 
 void
@@ -842,6 +1176,11 @@ NetGame::end_game(const std::string& notice)
   m_phase = Phase::ENDING;
   m_stalled = false;
   m_paused = false;
+  m_catchup_active = false;
+  m_catchup_replaying = false;
+  m_pending_slot_add.reset();
+  m_slot_acks.clear();
+  m_join_status_active = false;
   write_result("ENDED: " + notice);
 
   MenuManager::instance().clear_menu_stack();
@@ -852,7 +1191,8 @@ NetGame::end_game(const std::string& notice)
 void
 NetGame::on_back_in_lobby()
 {
-  if (m_phase == Phase::STARTING || m_phase == Phase::PLAYING || m_phase == Phase::ENDING)
+  if (m_phase == Phase::STARTING || m_phase == Phase::CATCHING_UP ||
+      m_phase == Phase::PLAYING || m_phase == Phase::ENDING)
   {
     if (!m_game_was_ended)
     {
@@ -884,12 +1224,22 @@ NetGame::restore_after_game()
   if (m_session)
     m_session->set_patient(false);
   m_frames.clear();
+  m_history.clear();
   m_pending_inputs.clear();
+  m_game_joins.clear();
+  m_reconnect_coins.clear();
   m_hashes.clear();
   m_peer_hashes.clear();
   m_player_coins.clear();
+  m_dropped.clear();
   m_stalled = false;
   m_paused = false;
+  m_pause_detail.clear();
+  m_join_requested = false;
+  m_queued_join_peer.reset();
+  m_pending_slot_add.reset();
+  m_slot_acks.clear();
+  clear_catch_up_state();
 
   m_phase = m_session ? Phase::LOBBY : Phase::NONE;
   m_ready = false;
@@ -904,17 +1254,26 @@ NetGame::restore_after_game()
 }
 
 void
-NetGame::set_paused(bool paused)
+NetGame::set_paused(bool paused, const std::string& detail)
 {
   if (!is_host() || m_phase != Phase::PLAYING || m_paused == paused)
     return;
+  if (!paused && m_catchup_active)
+  {
+    add_log("Wait for the joining player to finish catching up.");
+    return;
+  }
 
   m_paused = paused;
+  m_pause_detail = paused ? detail : "";
   PauseMessage msg;
   msg.paused = paused;
+  msg.detail = m_pause_detail;
   m_session->broadcast(CHANNEL_CONTROL, encode(msg));
   m_session->flush();
-  add_log(paused ? "Game paused for everyone." : "Game resumed.");
+  add_log(paused ? (detail.empty() ? "Game paused for everyone."
+                                  : "Game paused: " + detail)
+                 : "Game resumed.");
   touch();
 }
 
@@ -1030,6 +1389,10 @@ NetGame::host_complete_frames()
   // Frames go out in order: the next one to send is the first we don't have.
   for (uint32_t frame = m_frame; ; ++frame)
   {
+    // Do not complete (or broadcast) the frame where new players appear before
+    // the addition has been applied: it would go out with the wrong size.
+    if (m_pending_slot_add && frame >= m_pending_slot_add->frame)
+      return;
     if (m_frames.count(frame))
       continue;
     auto it = m_pending_inputs.find(frame);
@@ -1054,6 +1417,7 @@ NetGame::host_complete_frames()
       full.masks.insert(full.masks.end(), part->second.begin(), part->second.end());
     }
     m_frames[frame] = full.masks;
+    m_history[frame] = full.masks;
     m_pending_inputs.erase(it);
     m_session->broadcast(CHANNEL_GAME, encode(full));
   }
@@ -1074,6 +1438,22 @@ NetGame::host_drop_machine(uint8_t peer_id, const std::string& name)
   while (m_frames.count(frame))
     ++frame;
   m_dropped[peer_id] = frame;
+
+  // Remember their coin scores in case they come back under the same name.
+  int base = 0;
+  for (const auto& slot : m_slots)
+  {
+    if (slot.peer_id == peer_id)
+    {
+      std::vector<uint32_t> coins;
+      for (int i = 0; i < slot.local_players; ++i)
+        if (base + i < static_cast<int>(m_player_coins.size()))
+          coins.push_back(m_player_coins[static_cast<size_t>(base + i)]);
+      m_reconnect_coins[name] = coins;
+      break;
+    }
+    base += slot.local_players;
+  }
 
   PlayerDropMessage drop;
   drop.peer_id = peer_id;
@@ -1096,6 +1476,10 @@ NetGame::is_dropped(uint8_t peer_id, uint32_t frame) const
 void
 NetGame::on_coin_collected(int player_id)
 {
+  // Replaying history must not count the coins twice: the host's current
+  // scores are restored when the replay finishes.
+  if (m_catchup_replaying)
+    return;
   if (!in_game() || player_id < 0 || player_id >= static_cast<int>(m_player_coins.size()))
     return;
   ++m_player_coins[static_cast<size_t>(player_id)];
@@ -1151,7 +1535,7 @@ NetGame::on_desync(uint32_t frame, const std::string& who)
 bool
 NetGame::can_step()
 {
-  if (m_phase == Phase::STARTING)
+  if (m_phase == Phase::STARTING)   // hold every step until the level's screen is up
   {
     // Hold every step until the level's screen is up, so all machines start
     // frame 0 from the same state.
@@ -1161,13 +1545,45 @@ NetGame::can_step()
       return false;
     m_phase = Phase::PLAYING;
     touch();
+
+    // Someone asked to join while the level was loading: catch them up now.
+    if (is_host() && m_queued_join_peer)
+    {
+      const uint8_t peer = *m_queued_join_peer;
+      m_queued_join_peer.reset();
+      start_catch_up(peer);
+    }
   }
 
-  if (m_phase != Phase::PLAYING)
+  else if (m_phase == Phase::CATCHING_UP)
+  {
+    // Replay the running game locally: advance one frame per call.
+    if (m_frame >= m_catchup_target)
+      return false;
+    ScreenManager* screens = ScreenManager::current();
+    if (!screens || !m_game_session || !screens->is_top_screen(m_game_session) ||
+        screens->has_pending_actions())
+      return false;
+    if (!m_frames.count(m_frame))
+    {
+      auto it = m_catchup_inputs.find(m_frame);
+      if (it == m_catchup_inputs.end())
+        return false;
+      m_frames[m_frame] = std::move(it->second);
+      m_catchup_inputs.erase(it);
+    }
+    return true;
+  }
+  else if (m_phase != Phase::PLAYING)
     return true;
 
   // The host froze the shared simulation: no machine advances a frame.
   if (m_paused)
+    return false;
+
+  // Automated tests stop on an exact frame, so every machine reports the
+  // same last frame no matter how many steps one update ran.
+  if (m_automation.max_frames > 0 && m_frame >= m_automation.max_frames)
     return false;
 
   if (m_automation_finishing)
@@ -1189,8 +1605,29 @@ NetGame::can_step()
 void
 NetGame::before_step()
 {
-  if (m_phase != Phase::PLAYING)
+  if (m_phase != Phase::PLAYING && !m_catchup_replaying)
     return;
+
+  if (m_catchup_replaying)
+  {
+    // Recreate the mid-game joins that happened during the replay.
+    while (m_catchup_join_index < m_catchup_joins.size())
+    {
+      const CatchUpJoin& join = m_catchup_joins[m_catchup_join_index];
+      if (join.frame > m_frame)
+        break;
+      SlotAddMessage add;
+      add.frame = join.frame;
+      add.peer_id = join.peer_id;
+      add.local_players = join.local_players;
+      add.x = join.x;
+      add.y = join.y;
+      add.coins.assign(join.local_players, 0u);
+      add_slot_and_players(add, false);
+      ++m_catchup_join_index;
+    }
+    remove_dropped_players();
+  }
 
   // Our buttons now take effect input_delay frames from now.
   const uint32_t target = m_frame + m_input_delay;
@@ -1201,6 +1638,11 @@ NetGame::before_step()
   if (is_host())
   {
     host_add_input(HOST_PEER_ID, target, masks);
+  }
+  else if (m_catchup_replaying)
+  {
+    // Joiner has no local players; send nothing for this phase.
+    remove_dropped_players();
   }
   else
   {
@@ -1226,10 +1668,10 @@ NetGame::before_step()
 void
 NetGame::after_step()
 {
-  if (m_phase != Phase::PLAYING)
+  if (m_phase != Phase::PLAYING && !m_catchup_replaying)
     return;
 
-  if (m_frame % HASH_INTERVAL == 0 && m_game_session && m_game_session->has_current_sector())
+  if (m_frame % HASH_INTERVAL == 0 && m_game_session && m_game_session->has_current_sector() && !m_catchup_replaying)
   {
     uint64_t hash = compute_state_hash(*m_game_session);
     // Test aid: SUPERTUX_NETPLAY_FAKE_DESYNC=N makes a client report a wrong
@@ -1260,14 +1702,14 @@ NetGame::after_step()
     }
   }
 
-  if (m_phase != Phase::PLAYING)
+  if (m_phase != Phase::PLAYING && !m_catchup_replaying)
     return; // A desync was found just now.
 
   m_frames.erase(m_frame);
   ++m_frame;
 
   // Every machine has sent inputs by now, so all have loaded the level.
-  if (m_frame == PATIENT_UNTIL_FRAME)
+  if (!m_catchup_replaying && m_frame == PATIENT_UNTIL_FRAME)
     m_session->set_patient(false);
 }
 
@@ -1450,8 +1892,8 @@ void
 NetGame::run_automation()
 {
   const Automation& a = m_automation;
-  if (a.result_file.empty() && a.level.empty() && !a.auto_ready && a.start_when_machines <= 0 &&
-      a.pause_at == 0)
+  if (a.result_file.empty() && a.level.empty() && !a.auto_ready && !a.auto_join_game &&
+      a.start_when_machines <= 0 && a.pause_at == 0)
     return;
 
   if (m_phase == Phase::LOBBY && is_connected())
@@ -1467,6 +1909,10 @@ NetGame::run_automation()
     else if (a.auto_ready && !m_ready && m_local_level_status == LevelStatus::OK)
     {
       set_ready(true);
+    }
+    if (!is_host() && a.auto_join_game && m_host_in_game && !m_join_requested)
+    {
+      request_join_game();
     }
   }
 
@@ -1547,6 +1993,521 @@ NetGame::write_result(const std::string& text)
   std::ofstream out(m_automation.result_file, std::ios::trunc);
   out << text << "\n";
   log_warning << "Netplay result: " << text << std::endl;
+}
+
+// ---------------------------------------------------------------- mid-game join / catch-up
+
+void
+NetGame::clear_catch_up_state()
+{
+  m_catchup_active = false;
+  m_catchup_replaying = false;
+  m_catchup_ready_sent = false;
+  m_catchup_paused_by_us = false;
+  m_catchup_peer = 0;
+  m_catchup_name.clear();
+  m_catchup_target = 0;
+  m_catchup_progress = 0;
+  m_catchup_hash = 0;
+  m_catchup_started_at = {};
+  m_catchup_status_at = {};
+  m_catchup_inputs.clear();
+  m_catchup_joins.clear();
+  m_catchup_join_index = 0;
+  m_catchup_coins.clear();
+}
+
+int
+NetGame::slot_base(uint8_t peer_id) const
+{
+  int base = 0;
+  for (const auto& slot : m_slots)
+  {
+    if (slot.peer_id == peer_id)
+      return base;
+    base += slot.local_players;
+  }
+  return -1;
+}
+
+bool
+NetGame::has_slot(uint8_t peer_id) const
+{
+  return slot_base(peer_id) >= 0;
+}
+
+bool
+NetGame::is_slot_active(uint8_t peer_id) const
+{
+  const int base = slot_base(peer_id);
+  if (base < 0)
+    return false;
+  return !is_dropped(peer_id, m_frame);
+}
+
+bool
+NetGame::get_join_spawn_position(Vector& position, std::string& sector) const
+{
+  if (!m_game_session || !m_game_session->has_current_sector())
+    return false;
+  if (!m_game_session->get_join_spawn_position(position))
+    return false;
+  sector = m_game_session->get_current_sector().get_name();
+  return true;
+}
+
+void
+NetGame::add_player_controllers(int count)
+{
+  if (count <= 0)
+    return;
+  std::vector<Controller*> routed;
+  for (const auto& controller : m_controllers)
+    routed.push_back(controller.get());
+  for (int i = 0; i < count; ++i)
+  {
+    m_controllers.push_back(std::make_unique<Controller>());
+    routed.push_back(m_controllers.back().get());
+  }
+  if (InputManager* input = InputManager::current())
+  {
+    // A level restart creates one Tux per input user, so keep the count in
+    // step with the global player count.
+    input->force_num_users(m_total_players);
+    input->set_player_controllers(routed);
+  }
+}
+
+void
+NetGame::refresh_player_controllers()
+{
+  std::vector<Controller*> routed;
+  for (int i = 0; i < m_total_players; ++i)
+    routed.push_back(m_controllers[i].get());
+  if (InputManager* input = InputManager::current())
+  {
+    input->force_num_users(m_total_players);
+    input->set_player_controllers(routed);
+  }
+}
+
+void
+NetGame::host_broadcast_catch_up_status(bool active)
+{
+  if (!is_host())
+    return;
+  CatchUpStatusMessage status;
+  status.name = m_catchup_name;
+  status.progress = m_catchup_progress;
+  status.target = m_catchup_target;
+  status.active = active;
+  m_session->broadcast(CHANNEL_CONTROL, encode(status));
+  m_join_status_name = status.name;
+  m_join_status_progress = status.progress;
+  m_join_status_target = status.target;
+  m_join_status_active = status.active;
+  touch();
+}
+
+void
+NetGame::host_cancel_catch_up(const std::string& reason)
+{
+  if (!is_host() || !m_catchup_active)
+    return;
+  add_log("Catch-up cancelled: " + reason);
+  if (m_catchup_peer != 0)
+  {
+    CatchUpFailedMessage failed;
+    failed.reason = reason;
+    m_session->send_to(m_catchup_peer, CHANNEL_CONTROL, encode(failed));
+    m_session->flush();
+  }
+  // Clear the flag before resuming: set_paused refuses to unpause while a
+  // catch-up is active.
+  m_catchup_active = false;
+  if (m_catchup_paused_by_us)
+    set_paused(false);
+  clear_catch_up_state();
+  host_broadcast_catch_up_status(false);
+  m_session->set_patient(false);
+  touch();
+}
+
+void
+NetGame::fail_catch_up(const std::string& reason)
+{
+  if (!m_catchup_replaying)
+    return;
+  add_log("Catch-up failed: " + reason);
+  CatchUpFailedMessage failed;
+  failed.reason = reason;
+  m_session->send_to_host(CHANNEL_CONTROL, encode(failed));
+  m_session->flush();
+  leave();
+}
+
+void
+NetGame::finish_catch_up()
+{
+  if (!m_catchup_replaying)
+    return;
+
+  // Verify the state checksum matches the host's.
+  if (m_game_session && m_game_session->has_current_sector())
+  {
+    uint64_t hash = compute_state_hash(*m_game_session);
+    if (hash != m_catchup_hash)
+    {
+      fail_catch_up("state checksum mismatch (expected " + std::to_string(m_catchup_hash)
+                    + ", got " + std::to_string(hash) + ")");
+      return;
+    }
+  }
+
+  m_catchup_replaying = false;
+  m_catchup_ready_sent = true;
+  // Restore the host's scores (the replay did not count coins).
+  m_player_coins = m_catchup_coins;
+  CatchUpReadyMessage ready;
+  ready.target_frame = m_catchup_target;
+  ready.target_hash = m_catchup_hash;
+  m_session->send_to_host(CHANNEL_CONTROL, encode(ready));
+  m_session->flush();
+  add_log("Replay complete, waiting to be added to the game...");
+}
+
+void
+NetGame::run_catch_up()
+{
+  if (m_phase != Phase::CATCHING_UP || !m_catchup_replaying)
+    return;
+
+  ScreenManager* screens = ScreenManager::current();
+  if (!screens || !m_game_session || !screens->is_top_screen(m_game_session) ||
+      screens->has_pending_actions())
+    return;
+
+  if (m_frame >= m_catchup_target)
+  {
+    finish_catch_up();
+    return;
+  }
+
+  // Report progress to the host.
+  if (m_frame != m_catchup_progress)
+  {
+    m_catchup_progress = m_frame;
+    CatchUpProgressMessage prog;
+    prog.frame = m_catchup_progress;
+    prog.target = m_catchup_target;
+    m_session->send_to_host(CHANNEL_CONTROL, encode(prog));
+    m_session->flush();
+  }
+}
+
+void
+NetGame::start_catch_up(uint8_t peer_id)
+{
+  if (!is_host() || m_phase != Phase::PLAYING || m_catchup_active || m_pending_slot_add)
+    return;
+  if (!m_game_session || !m_game_session->has_current_sector())
+    return;
+
+  const std::string name = peer_name(peer_id);
+  m_catchup_active = true;
+  m_catchup_peer = peer_id;
+  m_catchup_name = name;
+  m_catchup_target = m_frame;
+  m_catchup_progress = 0;
+  m_catchup_hash = compute_state_hash(*m_game_session);
+  m_catchup_started_at = std::chrono::steady_clock::now();
+  m_catchup_status_at = std::chrono::steady_clock::now();
+
+  m_catchup_paused_by_us = !m_paused;
+  if (!m_paused)
+    set_paused(true, name + " is joining the game...");
+
+  // Build CATCHUP_BEGIN.
+  CatchUpBeginMessage begin;
+  begin.start = m_start;
+  begin.target_frame = m_frame;
+  begin.target_hash = m_catchup_hash;
+  for (const auto& [id, frame] : m_dropped)
+    begin.drops.push_back({ id, frame });
+  begin.joins = m_game_joins;
+  begin.coins = m_player_coins;
+
+  m_session->send_to(peer_id, CHANNEL_GAME, encode(begin));
+
+  // Send historical frames in batches.
+  if (m_frame > 0)
+  {
+    for (uint32_t start = 0; start < m_frame; start += MAX_CATCHUP_BATCH)
+    {
+      uint32_t end = std::min<uint32_t>(start + static_cast<uint32_t>(MAX_CATCHUP_BATCH), m_frame);
+      CatchUpDataMessage data;
+      data.start_frame = start;
+      for (uint32_t f = start; f < end; ++f)
+      {
+        auto it = m_history.find(f);
+        if (it != m_history.end())
+          data.frames.push_back(it->second);
+        else
+          data.frames.push_back(std::vector<uint32_t>(static_cast<size_t>(m_total_players), 0));
+      }
+      if (!data.frames.empty())
+        m_session->send_to(peer_id, CHANNEL_GAME, encode(data));
+    }
+  }
+
+  m_session->flush();
+  m_session->set_patient(true);
+
+  host_broadcast_catch_up_status(true);
+  add_log(name + " is joining the game (catching up " + std::to_string(m_frame) + " frames)...");
+}
+
+void
+NetGame::begin_catch_up(const CatchUpBeginMessage& msg)
+{
+  if (m_phase != Phase::LOBBY)
+    return;
+
+  // Verify we have the level.
+  if (check_level(msg.start.level_path, msg.start.level_checksum) != LevelStatus::OK)
+  {
+    CatchUpFailedMessage failed;
+    failed.reason = "this machine does not have the same level";
+    m_session->send_to_host(CHANNEL_CONTROL, encode(failed));
+    m_session->flush();
+    add_log("Could not catch up: level mismatch");
+    leave();
+    return;
+  }
+
+  // Start the game with the original roster (we are not in it yet).
+  begin_game(msg.start, true, msg.target_frame, msg.target_hash);
+
+  if (m_phase != Phase::CATCHING_UP)
+    return; // begin_game failed
+
+  // begin_game() resets the game state, so record what happened during the
+  // running game afterwards.
+  m_dropped.clear();
+  for (const auto& d : msg.drops)
+    m_dropped[d.peer_id] = d.frame;
+  m_catchup_joins = msg.joins;
+  m_catchup_hash = msg.target_hash;
+
+  // The host's current scores are restored once the replay is done; the
+  // replay itself must not count the coins a second time.
+  m_catchup_coins = msg.coins;
+  m_catchup_inputs.clear();
+  m_catchup_join_index = 0;
+
+  // Tell the host we're about to start loading (progress 0).
+  m_session->set_patient(true);
+  CatchUpProgressMessage prog;
+  prog.frame = 0;
+  prog.target = msg.target_frame;
+  m_session->send_to_host(CHANNEL_CONTROL, encode(prog));
+  m_session->flush();
+}
+
+void
+NetGame::schedule_slot_add(uint8_t peer_id)
+{
+  if (!is_host() || m_pending_slot_add)
+    return;
+
+  const uint32_t ADD_DELAY = 60; // frames before the new players appear
+  const uint32_t frame = m_frame + ADD_DELAY;
+
+  Vector pos;
+  std::string sector;
+  if (!get_join_spawn_position(pos, sector))
+  {
+    pos = Vector(0.0f, 0.0f);
+    sector = "";
+  }
+
+  SlotAddMessage msg;
+  msg.frame = frame;
+  msg.peer_id = peer_id;
+
+  // Find the peer's local player count from the session.
+  uint8_t local_players = 1;
+  for (const auto& p : m_session->get_peers())
+    if (p.info.id == peer_id)
+    {
+      local_players = p.info.local_players;
+      break;
+    }
+  msg.local_players = local_players;
+  msg.x = pos.x;
+  msg.y = pos.y;
+  msg.sector = sector;
+  // Starting coins: 0 unless this is a reconnect.
+  std::string peer_name_str = peer_name(peer_id);
+  if (m_reconnect_coins.count(peer_name_str))
+  {
+    msg.coins = m_reconnect_coins[peer_name_str];
+    m_reconnect_coins.erase(peer_name_str);
+  }
+  else
+    msg.coins.assign(local_players, 0);
+
+  m_pending_slot_add = msg;
+  m_slot_acks.clear();
+  m_slot_ack_started_at = std::chrono::steady_clock::now();
+  // All current active peers (including the new one) must acknowledge.
+  for (const auto& p : m_session->get_peers())
+    if (p.info.id != HOST_PEER_ID && has_slot(p.info.id) && is_slot_active(p.info.id))
+      m_slot_acks.insert(p.info.id);
+  // The joining peer is not in m_slots yet; include it explicitly.
+  m_slot_acks.insert(peer_id);
+
+  // The joiner may have missed frames the host completed just before the
+  // catch-up started (they are still paused). Send them again.
+  for (const auto& [f, masks] : m_frames)
+    if (f >= m_catchup_target && f < frame)
+      m_session->send_to(peer_id, CHANNEL_GAME, encode(FrameMessage{ f, masks }));
+
+  // Broadcast the slot addition.
+  m_session->broadcast(CHANNEL_CONTROL, encode(msg));
+  m_session->flush();
+
+  add_log("Scheduled " + peer_name(peer_id) + " to join at frame " + std::to_string(frame));
+  host_broadcast_catch_up_status(false);
+}
+
+void
+NetGame::apply_pending_slot_add()
+{
+  if (!m_pending_slot_add)
+    return;
+  const auto& msg = *m_pending_slot_add;
+  if (m_frame < msg.frame)
+    return;
+
+  add_slot_and_players(msg, true); // record_join=true for the real addition
+  m_pending_slot_add.reset();
+  m_slot_acks.clear();
+  // The addition blocked the completion of this exact frame (it must go out
+  // with the new player in it). Complete it now that the schedule is cleared.
+  if (is_host())
+    host_complete_frames();
+}
+
+void
+NetGame::cancel_pending_slot_add(uint32_t frame, uint8_t peer_id,
+                                 const std::string& reason, bool tell_joiner)
+{
+  if (!m_pending_slot_add ||
+      m_pending_slot_add->frame != frame ||
+      m_pending_slot_add->peer_id != peer_id)
+    return;
+
+  if (is_host())
+  {
+    // Everyone drops the pending addition.
+    m_session->broadcast(CHANNEL_CONTROL, encode(SlotCancelMessage{ frame, peer_id }));
+    if (tell_joiner)
+    {
+      CatchUpFailedMessage failed;
+      failed.reason = reason;
+      m_session->send_to(peer_id, CHANNEL_CONTROL, encode(failed));
+    }
+    m_session->flush();
+
+    m_catchup_active = false;
+    if (m_catchup_paused_by_us)
+      set_paused(false);
+    m_catchup_paused_by_us = false;
+    m_catchup_peer = 0;
+    m_catchup_name.clear();
+    m_session->set_patient(false);
+    host_broadcast_catch_up_status(false);
+  }
+  m_pending_slot_add.reset();
+  m_slot_acks.clear();
+  add_log("Slot addition cancelled: " + reason);
+}
+
+void
+NetGame::add_slot_and_players(const SlotAddMessage& msg, bool record_join)
+{
+  if (has_slot(msg.peer_id))
+    return; // Already in the game.
+
+  // If this is the local player, update our local base/count.
+  bool is_self = (msg.peer_id == m_session->get_local_id());
+  int old_total = m_total_players;
+
+  m_slots.push_back({ msg.peer_id, msg.local_players });
+  m_total_players += msg.local_players;
+  m_player_coins.resize(static_cast<size_t>(m_total_players), 0);
+  for (uint8_t i = 0; i < msg.local_players; ++i)
+  {
+    size_t idx = old_total + i;
+    if (i < msg.coins.size())
+      m_player_coins[idx] = msg.coins[i];
+  }
+  if (is_self)
+  {
+    m_local_base = old_total;
+    m_local_count = msg.local_players;
+    // The bot state was sized when we were only watching the replay.
+    m_bot_held.assign(static_cast<size_t>(m_local_count), 0u);
+    m_bot_timer.assign(static_cast<size_t>(m_local_count), 0);
+  }
+  add_player_controllers(msg.local_players);
+  refresh_player_controllers();
+
+  // Spawn the new players at the given position.
+  if (m_game_session && m_game_session->has_current_sector())
+  {
+    const std::string& sector_name = m_game_session->get_current_sector().get_name();
+    bool same_sector = (msg.sector.empty() || sector_name == msg.sector);
+    Vector pos(msg.x, msg.y);
+    if (!same_sector)
+    {
+      // Fallback: put them near an existing player.
+      for (const Player* p : m_game_session->get_current_sector().get_players())
+        if (p->is_alive())
+        {
+          pos = p->get_pos();
+          break;
+        }
+    }
+    for (int id = old_total; id < old_total + msg.local_players; ++id)
+    {
+      // on_player_added() queues the Tux in the sector; spawn it right away
+      // through the reference, before the queue is flushed.
+      if (Player* added = m_game_session->on_player_added(id))
+        added->multiplayer_spawn_at(pos);
+    }
+  }
+
+  if (record_join && is_host())
+    m_game_joins.push_back({ msg.frame, msg.peer_id, msg.local_players, msg.x, msg.y });
+
+  // Frames already completed for this step or later do not contain the new
+  // players yet: extend them with "no buttons pressed".
+  for (auto& [f, masks] : m_frames)
+    if (f >= msg.frame && static_cast<int>(masks.size()) == old_total)
+      masks.insert(masks.end(), msg.local_players, 0u);
+
+  if (is_host())
+  {
+    // The new machine only starts sending inputs input_delay frames after the
+    // addition, so fill the gap with zeroes.
+    for (uint32_t f = msg.frame; f < msg.frame + m_input_delay; ++f)
+      m_pending_inputs[f][msg.peer_id] = std::vector<uint32_t>(msg.local_players, 0u);
+    host_complete_frames();
+  }
+
+  add_log(peer_name(msg.peer_id) + " joined the game.");
 }
 
 } // namespace netplay

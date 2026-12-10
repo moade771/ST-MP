@@ -16,6 +16,7 @@
 #include "netplay/net_messages.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace netplay {
 
@@ -67,6 +68,71 @@ read_masks(ByteReader& r, std::vector<uint32_t>& masks)
   for (auto& mask : masks)
     mask = r.u32();
   return r.ok();
+}
+
+uint32_t
+float_bits(float value)
+{
+  uint32_t bits = 0;
+  static_assert(sizeof(bits) == sizeof(value), "float must be 32 bits");
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+float
+bits_float(uint32_t bits)
+{
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+void
+write_start(ByteWriter& w, const StartMessage& msg)
+{
+  w.u32(msg.seed);
+  w.str(msg.level_path);
+  w.u32(msg.level_checksum);
+  w.u8(msg.input_delay);
+  const size_t count = std::min<size_t>(msg.slots.size(), MAX_MACHINES);
+  w.u8(static_cast<uint8_t>(count));
+  for (size_t i = 0; i < count; ++i)
+  {
+    w.u8(msg.slots[i].peer_id);
+    w.u8(msg.slots[i].local_players);
+  }
+}
+
+bool
+read_start(ByteReader& r, StartMessage& msg)
+{
+  msg.seed = r.u32();
+  msg.level_path = r.str(MAX_LEVEL_PATH_LENGTH);
+  msg.level_checksum = r.u32();
+  msg.input_delay = r.u8();
+  const uint8_t count = r.u8();
+  if (count == 0 || count > MAX_MACHINES)
+    return false;
+  size_t total_players = 0;
+  for (uint8_t i = 0; i < count; ++i)
+  {
+    GameSlot slot;
+    slot.peer_id = r.u8();
+    slot.local_players = r.u8();
+    if (slot.local_players == 0)
+      return false;
+    total_players += slot.local_players;
+    msg.slots.push_back(slot);
+  }
+  return r.ok() && total_players <= MAX_GAME_PLAYERS;
+}
+
+void
+write_coins(ByteWriter& w, const std::vector<uint32_t>& coins, uint8_t count)
+{
+  w.u8(count);
+  for (uint8_t i = 0; i < count; ++i)
+    w.u32(i < coins.size() ? coins[i] : 0);
 }
 
 } // namespace
@@ -176,17 +242,7 @@ encode(const StartMessage& msg)
 {
   ByteWriter w;
   w.u8(static_cast<uint8_t>(MessageType::START));
-  w.u32(msg.seed);
-  w.str(msg.level_path);
-  w.u32(msg.level_checksum);
-  w.u8(msg.input_delay);
-  const size_t count = std::min<size_t>(msg.slots.size(), MAX_MACHINES);
-  w.u8(static_cast<uint8_t>(count));
-  for (size_t i = 0; i < count; ++i)
-  {
-    w.u8(msg.slots[i].peer_id);
-    w.u8(msg.slots[i].local_players);
-  }
+  write_start(w, msg);
   return w.data();
 }
 
@@ -197,25 +253,7 @@ decode_start(const uint8_t* data, size_t size)
   if (!r)
     return std::nullopt;
   StartMessage msg;
-  msg.seed = r->u32();
-  msg.level_path = r->str(MAX_LEVEL_PATH_LENGTH);
-  msg.level_checksum = r->u32();
-  msg.input_delay = r->u8();
-  const uint8_t count = r->u8();
-  if (count == 0 || count > MAX_MACHINES)
-    return std::nullopt;
-  size_t total_players = 0;
-  for (uint8_t i = 0; i < count; ++i)
-  {
-    GameSlot slot;
-    slot.peer_id = r->u8();
-    slot.local_players = r->u8();
-    if (slot.local_players == 0)
-      return std::nullopt;
-    total_players += slot.local_players;
-    msg.slots.push_back(slot);
-  }
-  if (total_players > MAX_GAME_PLAYERS)
+  if (!read_start(*r, msg))
     return std::nullopt;
   return finish(*r, std::move(msg));
 }
@@ -344,6 +382,7 @@ encode(const PauseMessage& msg)
   ByteWriter w;
   w.u8(static_cast<uint8_t>(MessageType::PAUSE));
   w.u8(msg.paused ? 1 : 0);
+  w.str(msg.detail);
   return w.data();
 }
 
@@ -355,6 +394,338 @@ decode_pause(const uint8_t* data, size_t size)
     return std::nullopt;
   PauseMessage msg;
   msg.paused = r->u8() != 0;
+  msg.detail = sanitize_text(r->str(MAX_CHAT_LENGTH * 4), MAX_CHAT_LENGTH);
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const JoinGameMessage&)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::JOIN_GAME));
+  return w.data();
+}
+
+std::optional<JoinGameMessage>
+decode_join_game(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::JOIN_GAME);
+  if (!r)
+    return std::nullopt;
+  return finish(*r, JoinGameMessage{});
+}
+
+std::vector<uint8_t>
+encode(const JoinDeniedMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::JOIN_DENIED));
+  w.str(msg.reason);
+  return w.data();
+}
+
+std::optional<JoinDeniedMessage>
+decode_join_denied(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::JOIN_DENIED);
+  if (!r)
+    return std::nullopt;
+  JoinDeniedMessage msg;
+  msg.reason = sanitize_text(r->str(MAX_CHAT_LENGTH * 4), MAX_CHAT_LENGTH);
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const CatchUpBeginMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::CATCHUP_BEGIN));
+  write_start(w, msg.start);
+  w.u32(msg.target_frame);
+  w.u64(msg.target_hash);
+
+  const size_t drop_count = std::min<size_t>(msg.drops.size(), MAX_MACHINES);
+  w.u8(static_cast<uint8_t>(drop_count));
+  for (size_t i = 0; i < drop_count; ++i)
+  {
+    w.u8(msg.drops[i].peer_id);
+    w.u32(msg.drops[i].frame);
+  }
+
+  const size_t join_count = std::min<size_t>(msg.joins.size(), MAX_GAME_PLAYERS);
+  w.u8(static_cast<uint8_t>(join_count));
+  for (size_t i = 0; i < join_count; ++i)
+  {
+    w.u32(msg.joins[i].frame);
+    w.u8(msg.joins[i].peer_id);
+    w.u8(msg.joins[i].local_players);
+    w.u32(float_bits(msg.joins[i].x));
+    w.u32(float_bits(msg.joins[i].y));
+  }
+
+  const uint8_t coin_count = static_cast<uint8_t>(
+    std::min<size_t>(msg.coins.size(), MAX_GAME_PLAYERS));
+  write_coins(w, msg.coins, coin_count);
+  return w.data();
+}
+
+std::optional<CatchUpBeginMessage>
+decode_catchup_begin(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::CATCHUP_BEGIN);
+  if (!r)
+    return std::nullopt;
+  CatchUpBeginMessage msg;
+  if (!read_start(*r, msg.start))
+    return std::nullopt;
+  msg.target_frame = r->u32();
+  msg.target_hash = r->u64();
+
+  const uint8_t drop_count = r->u8();
+  if (drop_count > MAX_MACHINES)
+    return std::nullopt;
+  for (uint8_t i = 0; i < drop_count; ++i)
+  {
+    CatchUpDrop drop;
+    drop.peer_id = r->u8();
+    drop.frame = r->u32();
+    if (drop.frame > msg.target_frame)
+      return std::nullopt;
+    msg.drops.push_back(drop);
+  }
+
+  const uint8_t join_count = r->u8();
+  if (join_count > MAX_GAME_PLAYERS)
+    return std::nullopt;
+  for (uint8_t i = 0; i < join_count; ++i)
+  {
+    CatchUpJoin join;
+    join.frame = r->u32();
+    join.peer_id = r->u8();
+    join.local_players = r->u8();
+    if (join.local_players == 0 || join.frame > msg.target_frame)
+      return std::nullopt;
+    join.x = bits_float(r->u32());
+    join.y = bits_float(r->u32());
+    msg.joins.push_back(join);
+  }
+
+  const uint8_t coin_count = r->u8();
+  if (coin_count > MAX_GAME_PLAYERS)
+    return std::nullopt;
+  msg.coins.resize(coin_count);
+  for (auto& coin : msg.coins)
+    coin = r->u32();
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const CatchUpDataMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::CATCHUP_DATA));
+  w.u32(msg.start_frame);
+  const size_t count = std::min(msg.frames.size(), MAX_CATCHUP_BATCH);
+  w.u16(static_cast<uint16_t>(count));
+  for (size_t i = 0; i < count; ++i)
+    write_masks(w, msg.frames[i]);
+  return w.data();
+}
+
+std::optional<CatchUpDataMessage>
+decode_catchup_data(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::CATCHUP_DATA);
+  if (!r)
+    return std::nullopt;
+  CatchUpDataMessage msg;
+  msg.start_frame = r->u32();
+  const uint16_t count = r->u16();
+  if (count == 0 || count > MAX_CATCHUP_BATCH)
+    return std::nullopt;
+  msg.frames.resize(count);
+  for (auto& masks : msg.frames)
+  {
+    if (!read_masks(*r, masks))
+      return std::nullopt;
+  }
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const CatchUpProgressMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::CATCHUP_PROGRESS));
+  w.u32(msg.frame);
+  w.u32(msg.target);
+  return w.data();
+}
+
+std::optional<CatchUpProgressMessage>
+decode_catchup_progress(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::CATCHUP_PROGRESS);
+  if (!r)
+    return std::nullopt;
+  CatchUpProgressMessage msg;
+  msg.frame = r->u32();
+  msg.target = r->u32();
+  if (msg.frame > msg.target)
+    return std::nullopt;
+  return finish(*r, msg);
+}
+
+std::vector<uint8_t>
+encode(const CatchUpStatusMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::CATCHUP_STATUS));
+  w.str(msg.name);
+  w.u32(msg.progress);
+  w.u32(msg.target);
+  w.u8(msg.active ? 1 : 0);
+  return w.data();
+}
+
+std::optional<CatchUpStatusMessage>
+decode_catchup_status(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::CATCHUP_STATUS);
+  if (!r)
+    return std::nullopt;
+  CatchUpStatusMessage msg;
+  msg.name = sanitize_text(r->str(MAX_NAME_LENGTH * 4), MAX_NAME_LENGTH);
+  msg.progress = r->u32();
+  msg.target = r->u32();
+  msg.active = r->u8() != 0;
+  if (msg.progress > msg.target)
+    return std::nullopt;
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const CatchUpFailedMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::CATCHUP_FAILED));
+  w.str(msg.reason);
+  return w.data();
+}
+
+std::optional<CatchUpFailedMessage>
+decode_catchup_failed(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::CATCHUP_FAILED);
+  if (!r)
+    return std::nullopt;
+  CatchUpFailedMessage msg;
+  msg.reason = sanitize_text(r->str(MAX_CHAT_LENGTH * 4), MAX_CHAT_LENGTH);
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const CatchUpReadyMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::CATCHUP_READY));
+  w.u32(msg.target_frame);
+  w.u64(msg.target_hash);
+  return w.data();
+}
+
+std::optional<CatchUpReadyMessage>
+decode_catchup_ready(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::CATCHUP_READY);
+  if (!r)
+    return std::nullopt;
+  CatchUpReadyMessage msg;
+  msg.target_frame = r->u32();
+  msg.target_hash = r->u64();
+  return finish(*r, msg);
+}
+
+std::vector<uint8_t>
+encode(const SlotAddMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::SLOT_ADD));
+  w.u32(msg.frame);
+  w.u8(msg.peer_id);
+  w.u8(msg.local_players);
+  w.u32(float_bits(msg.x));
+  w.u32(float_bits(msg.y));
+  w.str(msg.sector);
+  write_coins(w, msg.coins, msg.local_players);
+  return w.data();
+}
+
+std::optional<SlotAddMessage>
+decode_slot_add(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::SLOT_ADD);
+  if (!r)
+    return std::nullopt;
+  SlotAddMessage msg;
+  msg.frame = r->u32();
+  msg.peer_id = r->u8();
+  msg.local_players = r->u8();
+  if (msg.local_players == 0 || msg.local_players > MAX_GAME_PLAYERS)
+    return std::nullopt;
+  msg.x = bits_float(r->u32());
+  msg.y = bits_float(r->u32());
+  msg.sector = r->str(MAX_LEVEL_PATH_LENGTH);
+  const uint8_t coin_count = r->u8();
+  if (coin_count != msg.local_players)
+    return std::nullopt;
+  msg.coins.resize(coin_count);
+  for (auto& coin : msg.coins)
+    coin = r->u32();
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
+encode(const SlotAddAckMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::SLOT_ADD_ACK));
+  w.u32(msg.frame);
+  w.u8(msg.peer_id);
+  return w.data();
+}
+
+std::optional<SlotAddAckMessage>
+decode_slot_add_ack(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::SLOT_ADD_ACK);
+  if (!r)
+    return std::nullopt;
+  SlotAddAckMessage msg;
+  msg.frame = r->u32();
+  msg.peer_id = r->u8();
+  return finish(*r, msg);
+}
+
+std::vector<uint8_t>
+encode(const SlotCancelMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::SLOT_CANCEL));
+  w.u32(msg.frame);
+  w.u8(msg.peer_id);
+  return w.data();
+}
+
+std::optional<SlotCancelMessage>
+decode_slot_cancel(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::SLOT_CANCEL);
+  if (!r)
+    return std::nullopt;
+  SlotCancelMessage msg;
+  msg.frame = r->u32();
+  msg.peer_id = r->u8();
   return finish(*r, msg);
 }
 

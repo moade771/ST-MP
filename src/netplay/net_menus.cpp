@@ -155,7 +155,7 @@ NetFindMenu::rebuild()
       continue;
     }
     if (game.info.in_game)
-      text += " - playing, you join the next level";
+      text += " - playing, join in progress";
     else if (!game.info.level_title.empty())
       text += " - " + game.info.level_title;
     add_entry(static_cast<int>(i), text).set_help(game.address + ":" + std::to_string(game.info.game_port));
@@ -220,6 +220,9 @@ NetLobbyMenu::NetLobbyMenu(Kind kind) :
       add_label("Lobby");
       add_hl();
       add_toggle(MNID_READY, "Ready", &m_ready);
+      if (NetGame::get().is_host_in_game())
+        add_entry(MNID_JOIN_GAME, "Join the game in progress")
+          .set_help("Replays the running level locally, then adds your Tux");
       add_hl();
       add_textfield("Chat", &m_chat);
       add_entry(MNID_SEND, "Send message");
@@ -270,6 +273,10 @@ NetLobbyMenu::menu_action(MenuItem& item)
     case MNID_READY:
       game.set_ready(m_ready);
       m_ready = game.is_ready();
+      break;
+
+    case MNID_JOIN_GAME:
+      game.request_join_game();
       break;
 
     case MNID_SEND:

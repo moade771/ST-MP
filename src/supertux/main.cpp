@@ -793,6 +793,7 @@ Main::launch_game(const CommandLineArguments& args)
       automation.level = args.netplay_level.value_or("");
       automation.start_when_machines = args.netplay_start_when.value_or(0);
       automation.auto_ready = args.netplay_auto_ready;
+      automation.auto_join_game = args.netplay_auto_join;
       automation.bot = args.netplay_bot;
       automation.max_frames = static_cast<uint32_t>(args.netplay_frames.value_or(0));
       automation.pause_at = static_cast<uint32_t>(args.netplay_pause_at.value_or(0));

@@ -126,6 +126,100 @@ struct PlayerDropMessage
 struct PauseMessage
 {
   bool paused = false;
+  std::string detail; ///< Why the host paused, e.g. "Mia is joining"
+};
+
+/** One machine that joined after the level started, and when. */
+struct CatchUpJoin
+{
+  uint32_t frame = 0;
+  uint8_t peer_id = 0;
+  uint8_t local_players = 1;
+  float x = 0.0f; ///< Where its players were spawned, exactly
+  float y = 0.0f;
+};
+
+/** One machine that left; reproduced while replaying the level history. */
+struct CatchUpDrop
+{
+  uint8_t peer_id = 0;
+  uint32_t frame = 0;
+};
+
+/** Host -> joiner: the original game start plus the frame to replay to. */
+struct CatchUpBeginMessage
+{
+  StartMessage start;
+  uint32_t target_frame = 0;
+  uint64_t target_hash = 0; ///< State checksum the replay must match
+  std::vector<CatchUpDrop> drops;
+  std::vector<CatchUpJoin> joins;
+  std::vector<uint32_t> coins; ///< Current per-player coin scores
+};
+
+/** Host -> joiner: everyone's input masks for a batch of historical frames. */
+struct CatchUpDataMessage
+{
+  uint32_t start_frame = 0;
+  std::vector<std::vector<uint32_t>> frames;
+};
+
+/** Joiner -> host: how far the local replay has got. */
+struct CatchUpProgressMessage
+{
+  uint32_t frame = 0;
+  uint32_t target = 0;
+};
+
+/** Host -> everyone: progress of the player who is joining. */
+struct CatchUpStatusMessage
+{
+  std::string name;
+  uint32_t progress = 0;
+  uint32_t target = 0;
+  bool active = false;
+};
+
+struct JoinGameMessage {};
+
+struct JoinDeniedMessage
+{
+  std::string reason;
+};
+
+/** Add a machine's players at a future frame. All machines apply it together. */
+struct SlotAddMessage
+{
+  uint32_t frame = 0;
+  uint8_t peer_id = 0;
+  uint8_t local_players = 1;
+  float x = 0.0f;
+  float y = 0.0f;
+  std::string sector; ///< Sector the joiners were spawned in
+  std::vector<uint32_t> coins; ///< Starting per-player coin scores
+};
+
+struct SlotAddAckMessage
+{
+  uint32_t frame = 0;
+  uint8_t peer_id = 0;
+};
+
+struct SlotCancelMessage
+{
+  uint32_t frame = 0;
+  uint8_t peer_id = 0;
+};
+
+struct CatchUpFailedMessage
+{
+  std::string reason;
+};
+
+struct CatchUpReadyMessage
+{
+  uint32_t target_frame = 0;
+  uint64_t target_hash = 0;
 };
 
 std::vector<uint8_t> encode(const LobbyStateMessage& msg);
@@ -137,6 +231,17 @@ std::vector<uint8_t> encode(const InputMessage& msg);
 std::vector<uint8_t> encode(const FrameMessage& msg);
 std::vector<uint8_t> encode(const HashMessage& msg);
 std::vector<uint8_t> encode(const GameEndMessage& msg);
+std::vector<uint8_t> encode(const JoinGameMessage& msg);
+std::vector<uint8_t> encode(const JoinDeniedMessage& msg);
+std::vector<uint8_t> encode(const CatchUpBeginMessage& msg);
+std::vector<uint8_t> encode(const CatchUpDataMessage& msg);
+std::vector<uint8_t> encode(const CatchUpProgressMessage& msg);
+std::vector<uint8_t> encode(const CatchUpStatusMessage& msg);
+std::vector<uint8_t> encode(const CatchUpFailedMessage& msg);
+std::vector<uint8_t> encode(const CatchUpReadyMessage& msg);
+std::vector<uint8_t> encode(const SlotAddMessage& msg);
+std::vector<uint8_t> encode(const SlotAddAckMessage& msg);
+std::vector<uint8_t> encode(const SlotCancelMessage& msg);
 
 std::optional<LobbyStateMessage> decode_lobby_state(const uint8_t* data, size_t size);
 std::optional<ReadyMessage> decode_ready(const uint8_t* data, size_t size);
@@ -147,5 +252,19 @@ std::optional<HashMessage> decode_hash(const uint8_t* data, size_t size);
 std::optional<GameEndMessage> decode_game_end(const uint8_t* data, size_t size);
 std::optional<PlayerDropMessage> decode_player_drop(const uint8_t* data, size_t size);
 std::optional<PauseMessage> decode_pause(const uint8_t* data, size_t size);
+std::optional<JoinGameMessage> decode_join_game(const uint8_t* data, size_t size);
+std::optional<JoinDeniedMessage> decode_join_denied(const uint8_t* data, size_t size);
+std::optional<CatchUpBeginMessage> decode_catchup_begin(const uint8_t* data, size_t size);
+std::optional<CatchUpDataMessage> decode_catchup_data(const uint8_t* data, size_t size);
+std::optional<CatchUpProgressMessage> decode_catchup_progress(const uint8_t* data, size_t size);
+std::optional<CatchUpStatusMessage> decode_catchup_status(const uint8_t* data, size_t size);
+std::optional<CatchUpFailedMessage> decode_catchup_failed(const uint8_t* data, size_t size);
+std::optional<CatchUpReadyMessage> decode_catchup_ready(const uint8_t* data, size_t size);
+std::optional<SlotAddMessage> decode_slot_add(const uint8_t* data, size_t size);
+std::optional<SlotAddAckMessage> decode_slot_add_ack(const uint8_t* data, size_t size);
+std::optional<SlotCancelMessage> decode_slot_cancel(const uint8_t* data, size_t size);
+
+/** Most historical frames in one CATCHUP_DATA packet. */
+constexpr size_t MAX_CATCHUP_BATCH = 256;
 
 } // namespace netplay

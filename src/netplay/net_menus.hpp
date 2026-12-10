@@ -72,7 +72,7 @@ public:
   void sync();
 
 private:
-  enum { MNID_CHOOSE_LEVEL = 1, MNID_START, MNID_READY, MNID_SEND, MNID_LEAVE };
+  enum { MNID_CHOOSE_LEVEL = 1, MNID_START, MNID_READY, MNID_SEND, MNID_LEAVE, MNID_JOIN_GAME };
 
   Kind m_kind;
   bool m_ready;

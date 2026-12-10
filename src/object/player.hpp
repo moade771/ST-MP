@@ -468,6 +468,8 @@ public:
   void sideways_push(float delta);
 
   void multiplayer_prepare_spawn();
+  /** Put this player into play at an exact position (joining a running game). */
+  void multiplayer_spawn_at(const Vector& position);
 
   inline void set_ending_direction(int direction) { m_ending_direction = direction; }
   inline int get_ending_direction() const { return m_ending_direction; }

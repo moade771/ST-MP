@@ -59,6 +59,7 @@ CommandLineArguments::CommandLineArguments() :
   netplay_level(),
   netplay_start_when(),
   netplay_auto_ready(false),
+  netplay_auto_join(false),
   netplay_bot(false),
   netplay_frames(),
   netplay_pause_at(),
@@ -155,6 +156,7 @@ CommandLineArguments::print_help(const char* arg0) const
     << "  --netplay-level PATH         (Testing) Host: pick this level, e.g. levels/world1/intro.stl" << "\n"
     << "  --netplay-start-when N       (Testing) Host: start once N computers are in and ready" << "\n"
     << "  --netplay-auto-ready         (Testing) Join: mark ready as soon as the level is known" << "\n"
+    << "  --netplay-auto-join          (Testing) Join: join a game already in progress" << "\n"
     << "  --netplay-bot                (Testing) A bot plays instead of the keyboard" << "\n"
     << "  --netplay-frames N           (Testing) End the game after N frames and quit" << "\n"
     << "  --netplay-pause-at N         (Testing) Host: pause the game at frame N" << "\n"
@@ -398,6 +400,10 @@ CommandLineArguments::parse_args(int argc, char** argv)
     else if (arg == "--netplay-auto-ready")
     {
       netplay_auto_ready = true;
+    }
+    else if (arg == "--netplay-auto-join")
+    {
+      netplay_auto_join = true;
     }
     else if (arg == "--netplay-bot")
     {

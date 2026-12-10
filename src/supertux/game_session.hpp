@@ -100,7 +100,7 @@ public:
                          const bool make_invincible = false);
   void reset_level();
 
-  void on_player_added(int id);
+  Player* on_player_added(int id);
   bool on_player_removed(int id);
 
   void set_start_point(const std::string& sector, const std::string& spawnpoint);
@@ -119,6 +119,9 @@ public:
 
   void set_checkpoint_pos(const std::string& sectorname, const Vector& pos);
   inline const SpawnPoint* get_active_checkpoint_spawnpoint() const { return m_activated_checkpoint; }
+
+  /** Where a player joining the current sector should appear. */
+  bool get_join_spawn_position(Vector& position) const;
 
   inline Sector& get_current_sector() const { return *m_currentsector; }
   inline bool has_current_sector() const { return m_currentsector != nullptr; }

@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <set>
 
 #include "util/log.hpp"
 
@@ -150,6 +151,9 @@ struct NetSession::Impl
   std::vector<PeerInfo> peers; ///< Everyone, us included
   std::vector<Remote> remotes; ///< Host only
   std::vector<Event> events;
+  /** Host: ids already handed out. Never reused during a session, so a
+      reconnecting machine cannot inherit the slot of a dropped one. */
+  std::set<uint8_t> used_ids;
 
   int max_machines = MAX_MACHINES;
   bool accepting_joins = true;
@@ -224,7 +228,8 @@ struct NetSession::Impl
   uint8_t free_peer_id() const
   {
     for (int id = 1; id < MAX_MACHINES; ++id)
-      if (!find_peer(static_cast<uint8_t>(id)))
+      if (!find_peer(static_cast<uint8_t>(id)) &&
+          used_ids.count(static_cast<uint8_t>(id)) == 0)
         return static_cast<uint8_t>(id);
     return 0;
   }
@@ -274,6 +279,13 @@ struct NetSession::Impl
     }
 
     remote.info.id = free_peer_id();
+    if (remote.info.id == 0)
+    {
+      reject(remote, RejectReason::SESSION_FULL,
+             "no free player slot after earlier players left");
+      return;
+    }
+    used_ids.insert(remote.info.id);
     remote.info.name = sanitize_text(hello->name, MAX_NAME_LENGTH);
     if (remote.info.name.find_first_not_of(' ') == std::string::npos)
       remote.info.name = default_name(remote.info.id);
@@ -529,6 +541,7 @@ struct NetSession::Impl
     error.clear();
     events.clear();
     peers.clear();
+    used_ids.clear();
     self = PeerInfo();
     self.name = sanitize_text(name, MAX_NAME_LENGTH);
     self.local_players = static_cast<uint8_t>(std::clamp(local_players, 1, 8));

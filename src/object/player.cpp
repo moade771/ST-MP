@@ -3135,6 +3135,20 @@ Player::multiplayer_respawn()
 }
 
 void
+Player::multiplayer_spawn_at(const Vector& position)
+{
+  m_dying = false;
+  m_dead = false;
+  m_deactivated = false;
+  m_ghost_mode = false;
+  set_group(COLGROUP_MOVING);
+  m_physic.reset();
+
+  set_pos_reset(position);
+  m_target.reset();
+}
+
+void
 Player::stop_rolling(bool violent)
 {
   m_sprite->set_angle(0.0f);

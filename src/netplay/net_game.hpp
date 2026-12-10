@@ -20,12 +20,15 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
 #include <functional>
 
+#include "math/fwd.hpp"
 #include "netplay/net_discovery.hpp"
 #include "netplay/net_messages.hpp"
 #include "netplay/net_session.hpp"
@@ -59,11 +62,12 @@ class NetGame final
 public:
   enum class Phase
   {
-    NONE,     ///< No session
-    LOBBY,    ///< In a session, choosing a level / getting ready (or connecting)
-    STARTING, ///< Level loaded, waiting for its screen to come up
-    PLAYING,  ///< Lockstep game running
-    ENDING    ///< Game over, waiting to be back in the lobby
+    NONE,        ///< No session
+    LOBBY,       ///< In a session, choosing a level / getting ready (or connecting)
+    STARTING,    ///< Level loaded, waiting for its screen to come up
+    CATCHING_UP, ///< Replaying the running game locally before joining it
+    PLAYING,     ///< Lockstep game running
+    ENDING       ///< Game over, waiting to be back in the lobby
   };
 
   struct LobbyPeer
@@ -81,6 +85,7 @@ public:
     std::string level;              ///< Host: pick this level
     int start_when_machines = 0;    ///< Host: start once this many machines are in and ready
     bool auto_ready = false;        ///< Client: mark ready as soon as we have the level
+    bool auto_join_game = false;    ///< Client: ask to join a game already running
     bool bot = false;               ///< Play with a simple bot instead of the keyboard
     uint32_t max_frames = 0;        ///< Stop the game after this many frames and quit
     uint32_t pause_at = 0;          ///< Host: pause at this frame (test aid)
@@ -107,7 +112,11 @@ public:
 
   Phase get_phase() const { return m_phase; }
   bool in_session() const { return m_phase != Phase::NONE; }
-  bool in_game() const { return m_phase == Phase::STARTING || m_phase == Phase::PLAYING; }
+  bool in_game() const {
+    return m_phase == Phase::STARTING || m_phase == Phase::CATCHING_UP ||
+           m_phase == Phase::PLAYING;
+  }
+  bool is_catching_up() const { return m_phase == Phase::CATCHING_UP; }
   bool is_host() const;
   bool is_connected() const;
   NetSession* get_session() { return m_session.get(); }
@@ -134,8 +143,10 @@ public:
   /** Client: mark ourselves ready (only works once we have the level). */
   void set_ready(bool ready);
   bool is_ready() const { return m_ready; }
-  /** Client: whether the host is in a game right now (we join the next one). */
+  /** Client: whether the host is in a game right now. */
   bool is_host_in_game() const { return m_host_in_game; }
+  /** Client: ask the host to catch us up and add us to the running game. */
+  bool request_join_game();
   /** In a game: how many players this machine controls (they use local users 0..n-1). */
   int get_local_player_count() const { return m_local_count; }
   /** Host: whether the game can start; if not, why. */
@@ -149,7 +160,7 @@ public:
 
   // ---- Game
   /** Host: freeze or resume the shared game on every machine. */
-  void set_paused(bool paused);
+  void set_paused(bool paused, const std::string& detail = "");
   void toggle_pause();
   bool is_paused() const { return m_paused; }
   /** A player touched a coin: count it for the in-game scoreboard. */
@@ -187,7 +198,8 @@ private:
   LevelStatus check_level(const std::string& path, uint32_t checksum) const;
 
   // Game internals
-  void begin_game(const StartMessage& start);
+  void begin_game(const StartMessage& start, bool catch_up = false,
+                  uint32_t catch_up_target = 0, uint64_t catch_up_hash = 0);
   void end_game(const std::string& notice);
   void restore_after_game();
   uint32_t sample_local_mask(int local_index);
@@ -206,6 +218,27 @@ private:
   void run_automation();
   void write_result(const std::string& text);
 
+  // Mid-game join / catch-up
+  void start_catch_up(uint8_t peer_id);
+  void begin_catch_up(const CatchUpBeginMessage& msg);
+  void run_catch_up();
+  void finish_catch_up();
+  void fail_catch_up(const std::string& reason);
+  void host_cancel_catch_up(const std::string& reason);
+  void host_broadcast_catch_up_status(bool active);
+  void schedule_slot_add(uint8_t peer_id);
+  void apply_pending_slot_add();
+  void cancel_pending_slot_add(uint32_t frame, uint8_t peer_id,
+                               const std::string& reason, bool tell_joiner);
+  void add_slot_and_players(const SlotAddMessage& msg, bool record_join);
+  void add_player_controllers(int count);
+  void refresh_player_controllers();
+  bool get_join_spawn_position(Vector& position, std::string& sector) const;
+  int slot_base(uint8_t peer_id) const;
+  bool has_slot(uint8_t peer_id) const;
+  bool is_slot_active(uint8_t peer_id) const;
+  void clear_catch_up_state();
+
 private:
   std::unique_ptr<NetSession> m_session;
   Phase m_phase;
@@ -222,9 +255,11 @@ private:
   std::map<uint8_t, LobbyPeerState> m_lobby; ///< By peer id
   bool m_ready;                              ///< Client: our ready flag
   bool m_host_in_game;                       ///< Client: the host is playing a game
+  bool m_join_requested;                     ///< Client: JOIN_GAME has been sent
   LevelStatus m_local_level_status;
 
   // Game state
+  StartMessage m_start;                      ///< The original game start (all machines)
   std::vector<GameSlot> m_slots;
   std::vector<uint32_t> m_player_coins; ///< Coins each player touched, for the scoreboard
   int m_total_players;
@@ -234,7 +269,10 @@ private:
   uint32_t m_frame;          ///< Next frame to simulate
   std::map<uint8_t, uint32_t> m_dropped; ///< Machines that left: their players are gone from this frame
   std::map<uint32_t, std::vector<uint32_t>> m_frames;     ///< Full inputs, by frame
+  std::map<uint32_t, std::vector<uint32_t>> m_history;    ///< Host: every frame ever completed
   std::map<uint32_t, std::map<uint8_t, std::vector<uint32_t>>> m_pending_inputs; ///< Host
+  std::vector<CatchUpJoin> m_game_joins;                    ///< Host: joins after frame 0
+  std::map<std::string, std::vector<uint32_t>> m_reconnect_coins; ///< Host
   std::map<uint32_t, uint64_t> m_hashes;                  ///< Ours, by frame
   std::map<uint32_t, std::map<uint8_t, uint64_t>> m_peer_hashes; ///< Host: clients' early arrivals
   uint32_t m_hashes_compared;
@@ -246,10 +284,41 @@ private:
   bool m_stalled;
   std::chrono::steady_clock::time_point m_stall_start;
   bool m_paused;             ///< The host froze the shared game
+  std::string m_pause_detail; ///< Why the host paused (catch-up, etc.)
   bool m_saw_pause;          ///< Client: the host paused the game at least once
   bool m_automation_pause_done; ///< The test pause already happened this game
   std::chrono::steady_clock::time_point m_automation_pause_until;
   bool m_game_was_ended;     ///< end_game() ran (vs. the level simply finishing)
+
+  // Mid-game join / catch-up
+  std::optional<uint8_t> m_queued_join_peer; ///< Host: requested while the level loaded
+  bool m_catchup_active;                     ///< Host: sending catch-up data / waiting for replay
+  bool m_catchup_replaying;                  ///< Client: the replay loop is running
+  bool m_catchup_ready_sent;                 ///< Client: CATCHUP_READY was sent
+  bool m_catchup_paused_by_us;               ///< Host: we paused for this join
+  uint8_t m_catchup_peer;
+  std::string m_catchup_name;
+  uint32_t m_catchup_target;
+  uint32_t m_catchup_progress;
+  uint64_t m_catchup_hash;
+  std::chrono::steady_clock::time_point m_catchup_started_at;
+  std::chrono::steady_clock::time_point m_catchup_status_at;
+  std::map<uint32_t, std::vector<uint32_t>> m_catchup_inputs; ///< Client: historical frames
+  std::vector<CatchUpJoin> m_catchup_joins;                  ///< Client: joins to reproduce
+  size_t m_catchup_join_index;
+  std::vector<uint32_t> m_catchup_coins;                     ///< Client: scores at the target
+
+  // A slot addition is scheduled for a future frame so it is never
+  // retroactive: every machine inserts the same players at the same step.
+  std::optional<SlotAddMessage> m_pending_slot_add;
+  std::set<uint8_t> m_slot_acks;             ///< Host: machines that scheduled the addition
+  std::chrono::steady_clock::time_point m_slot_ack_started_at;
+
+  // Status shown over the paused game by everyone.
+  std::string m_join_status_name;
+  uint32_t m_join_status_progress;
+  uint32_t m_join_status_target;
+  bool m_join_status_active;
 
   // Bot
   std::mt19937 m_bot_rng;

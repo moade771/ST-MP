@@ -199,7 +199,9 @@ NetLobbyScreen::draw(Compositor& compositor)
                                 ALIGN_LEFT, LAYER_GUI, GOOD_COLOR);
     else if (game.is_host_in_game())
       context.color().draw_text(Resources::small_font,
-                                "The others are playing this level. You join them when the next one starts.",
+                                game.get_phase() == NetGame::Phase::LOBBY
+                                  ? "The others are playing. Use \"Join the game in progress\" to jump in."
+                                  : "Joining the running game...",
                                 Vector(left, y), ALIGN_LEFT, LAYER_GUI, GOOD_COLOR);
     else if (!game.is_ready() && !game.get_level_path().empty())
       context.color().draw_text(Resources::small_font, "Tick \"Ready\" when you are.", Vector(left, y), ALIGN_LEFT,

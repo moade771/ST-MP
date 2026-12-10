@@ -37,7 +37,7 @@ namespace netplay {
 constexpr uint16_t DEFAULT_PORT = 3474;
 
 /** Bump whenever the message format changes. Peers must match exactly. */
-constexpr uint32_t PROTOCOL_VERSION = 4;
+constexpr uint32_t PROTOCOL_VERSION = 5;
 
 /** Identifies a SuperTux netplay HELLO, to reject stray traffic. */
 constexpr uint32_t PROTOCOL_MAGIC = 0x504E5453; // "STNP"
@@ -79,7 +79,24 @@ enum class MessageType : uint8_t
   HASH = 21,         ///< client -> host: state checksum after a frame
   GAME_END = 22,     ///< host -> clients: the game ended early (and why)
   PLAYER_DROP = 23,  ///< host -> clients: a machine left; its players go from a given frame
-  PAUSE = 24         ///< host -> clients: freeze/resume the shared game
+  PAUSE = 24,        ///< host -> clients: freeze/resume the shared game
+
+  // Phase 5: joining a game that is already running. The host pauses the
+  // game, sends the joiner every input since frame 0, and the joiner replays
+  // them locally until it matches the host. The new players are then added
+  // at a scheduled future frame so every machine inserts them at the same
+  // point without ever rewinding a player that has already been simulated.
+  JOIN_GAME = 25,        ///< client -> host: let me join the running game
+  JOIN_DENIED = 26,      ///< host -> client: you cannot join right now (and why)
+  CATCHUP_BEGIN = 27,    ///< host -> client: here is the original start and target
+  CATCHUP_DATA = 28,     ///< host -> client: a batch of historical input frames
+  CATCHUP_PROGRESS = 29, ///< client -> host: how far the replay has got
+  CATCHUP_READY = 30,    ///< client -> host: replay matched the host's checksum
+  CATCHUP_FAILED = 31,   ///< client -> host: replay could not match
+  CATCHUP_STATUS = 32,   ///< host -> everyone: who is joining and how far along
+  SLOT_ADD = 33,         ///< host -> everyone: add these players at this frame
+  SLOT_ADD_ACK = 34,     ///< client -> host: I have scheduled that addition
+  SLOT_CANCEL = 35       ///< host -> everyone: the scheduled addition is off
 };
 
 /** True for the lobby and game messages that NetSession passes through. */

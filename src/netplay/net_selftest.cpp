@@ -202,6 +202,104 @@ test_protocol(Report& r)
           lobby_back->peers[1].level_status == LevelStatus::MISSING && lobby_back->level_title == "A",
           "LOBBY_STATE round-trips");
 
+  CatchUpBeginMessage begin;
+  begin.start = start;
+  begin.target_frame = 4321;
+  begin.target_hash = 0x1122334455667788ull;
+  begin.drops = { { 2, 100 } };
+  begin.joins = { { 250, 3, 1, 120.5f, 300.25f } };
+  begin.coins = { 5, 6, 7 };
+  const auto begin_bytes = encode(begin);
+  const auto begin_back = decode_catchup_begin(begin_bytes.data(), begin_bytes.size());
+  r.check(begin_back && begin_back->target_frame == 4321 &&
+          begin_back->target_hash == begin.target_hash &&
+          begin_back->start.level_path == start.level_path &&
+          begin_back->drops.size() == 1 && begin_back->drops[0].peer_id == 2 &&
+          begin_back->joins.size() == 1 && begin_back->joins[0].frame == 250 &&
+          begin_back->joins[0].x == 120.5f && begin_back->coins == begin.coins,
+          "CATCHUP_BEGIN round-trips");
+
+  CatchUpDataMessage data;
+  data.start_frame = 300;
+  data.frames = { { 1, 2 }, { 3, 4 } };
+  const auto data_bytes = encode(data);
+  const auto data_back = decode_catchup_data(data_bytes.data(), data_bytes.size());
+  r.check(data_back && data_back->start_frame == 300 && data_back->frames.size() == 2 &&
+          data_back->frames[1][0] == 3 && data_back->frames[1][1] == 4,
+          "CATCHUP_DATA round-trips");
+
+  CatchUpProgressMessage progress{ 111, 5000 };
+  const auto progress_bytes = encode(progress);
+  const auto progress_back = decode_catchup_progress(progress_bytes.data(), progress_bytes.size());
+  r.check(progress_back && progress_back->frame == 111 && progress_back->target == 5000,
+          "CATCHUP_PROGRESS round-trips");
+
+  CatchUpStatusMessage status;
+  status.name = "Mia";
+  status.progress = 10;
+  status.target = 20;
+  status.active = true;
+  const auto status_bytes = encode(status);
+  const auto status_back = decode_catchup_status(status_bytes.data(), status_bytes.size());
+  r.check(status_back && status_back->name == "Mia" && status_back->progress == 10 &&
+          status_back->target == 20 && status_back->active,
+          "CATCHUP_STATUS round-trips");
+
+  JoinDeniedMessage denied;
+  denied.reason = "another player is joining";
+  const auto denied_bytes = encode(denied);
+  const auto denied_back = decode_join_denied(denied_bytes.data(), denied_bytes.size());
+  r.check(denied_back && denied_back->reason == denied.reason, "JOIN_DENIED round-trips");
+
+  SlotAddMessage slot;
+  slot.frame = 999;
+  slot.peer_id = 4;
+  slot.local_players = 2;
+  slot.x = -12.5f;
+  slot.y = 410.0f;
+  slot.sector = "main";
+  slot.coins = { 3, 8 };
+  const auto slot_bytes = encode(slot);
+  const auto slot_back = decode_slot_add(slot_bytes.data(), slot_bytes.size());
+  r.check(slot_back && slot_back->frame == 999 && slot_back->peer_id == 4 &&
+          slot_back->local_players == 2 && slot_back->x == -12.5f &&
+          slot_back->y == 410.0f && slot_back->sector == "main" && slot_back->coins == slot.coins,
+          "SLOT_ADD round-trips");
+
+  SlotAddAckMessage ack{ 999, 4 };
+  const auto ack_bytes = encode(ack);
+  const auto ack_back = decode_slot_add_ack(ack_bytes.data(), ack_bytes.size());
+  r.check(ack_back && ack_back->frame == 999 && ack_back->peer_id == 4, "SLOT_ADD_ACK round-trips");
+
+  SlotCancelMessage cancel{ 999, 4 };
+  const auto cancel_bytes = encode(cancel);
+  const auto cancel_back = decode_slot_cancel(cancel_bytes.data(), cancel_bytes.size());
+  r.check(cancel_back && cancel_back->frame == 999 && cancel_back->peer_id == 4, "SLOT_CANCEL round-trips");
+
+  CatchUpFailedMessage failed;
+  failed.reason = "checksum mismatch";
+  const auto failed_bytes = encode(failed);
+  const auto failed_back = decode_catchup_failed(failed_bytes.data(), failed_bytes.size());
+  r.check(failed_back && failed_back->reason == failed.reason, "CATCHUP_FAILED round-trips");
+
+  CatchUpReadyMessage ready{ 4321, begin.target_hash };
+  const auto ready_bytes = encode(ready);
+  const auto ready_back = decode_catchup_ready(ready_bytes.data(), ready_bytes.size());
+  r.check(ready_back && ready_back->target_frame == 4321 && ready_back->target_hash == ready.target_hash,
+          "CATCHUP_READY round-trips");
+
+  bool catchup_truncations_rejected = true;
+  for (size_t n = 0; n < begin_bytes.size(); ++n)
+    if (decode_catchup_begin(begin_bytes.data(), n))
+      catchup_truncations_rejected = false;
+  for (size_t n = 0; n < slot_bytes.size(); ++n)
+    if (decode_slot_add(slot_bytes.data(), n))
+      catchup_truncations_rejected = false;
+  for (size_t n = 0; n < ready_bytes.size(); ++n)
+    if (decode_catchup_ready(ready_bytes.data(), n))
+      catchup_truncations_rejected = false;
+  r.check(catchup_truncations_rejected, "truncated catch-up messages are rejected");
+
   bool game_truncations_rejected = true;
   for (size_t n = 0; n < start_bytes.size(); ++n)
     if (decode_start(start_bytes.data(), n))
