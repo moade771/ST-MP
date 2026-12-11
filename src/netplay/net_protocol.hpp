@@ -96,7 +96,13 @@ enum class MessageType : uint8_t
   CATCHUP_STATUS = 32,   ///< host -> everyone: who is joining and how far along
   SLOT_ADD = 33,         ///< host -> everyone: add these players at this frame
   SLOT_ADD_ACK = 34,     ///< client -> host: I have scheduled that addition
-  SLOT_CANCEL = 35       ///< host -> everyone: the scheduled addition is off
+  SLOT_CANCEL = 35,      ///< host -> everyone: the scheduled addition is off
+
+  // Phase 6: host-driven worldmap campaign. The host picks a worldmap and
+  // navigates it; every machine simulates the same worldmap from the host's
+  // navigation inputs. When the host enters a level, everyone plays it
+  // lockstep and returns to the worldmap when it is over.
+  CAMPAIGN_WORLDMAP = 36   ///< host -> clients: load and drive this worldmap
 };
 
 /** True for the lobby and game messages that NetSession passes through. */

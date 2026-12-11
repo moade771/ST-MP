@@ -57,6 +57,7 @@ CommandLineArguments::CommandLineArguments() :
   replay_max_steps(),
   netplay_selftest(false),
   netplay_level(),
+  netplay_campaign_return(false),
   netplay_start_when(),
   netplay_auto_ready(false),
   netplay_auto_join(false),
@@ -154,6 +155,10 @@ CommandLineArguments::print_help(const char* arg0) const
     << "  --netplay-name NAME          Your name in the session" << "\n"
     << "  --netplay-selftest           Test the network code on this machine and exit" << "\n"
     << "  --netplay-level PATH         (Testing) Host: pick this level, e.g. levels/world1/intro.stl" << "\n"
+    << "  --netplay-campaign PATH      (Testing) Host: start a worldmap campaign on this .stwm map" << "\n"
+    << "  --netplay-campaign-level PATH (Testing) Host: enter this level from the campaign map" << "\n"
+    << "  --netplay-campaign-at N      (Testing) Host: enter the campaign level at worldmap frame N" << "\n"
+    << "  --netplay-campaign-return    (Testing) Report when a campaign level ends and the map returns" << "\n"
     << "  --netplay-start-when N       (Testing) Host: start once N computers are in and ready" << "\n"
     << "  --netplay-auto-ready         (Testing) Join: mark ready as soon as the level is known" << "\n"
     << "  --netplay-auto-join          (Testing) Join: join a game already in progress" << "\n"
@@ -369,18 +374,24 @@ CommandLineArguments::parse_args(int argc, char** argv)
     {
       netplay_selftest = true;
     }
-    else if (arg == "--netplay-level" || arg == "--netplay-result")
+    else if (arg == "--netplay-level" || arg == "--netplay-result" ||
+             arg == "--netplay-campaign" || arg == "--netplay-campaign-level")
     {
       if (i + 1 >= argc)
         throw std::runtime_error(arg + " needs an argument");
       ++i;
       if (arg == "--netplay-level")
         netplay_level = std::string(argv[i]);
+      else if (arg == "--netplay-campaign")
+        netplay_campaign = std::string(argv[i]);
+      else if (arg == "--netplay-campaign-level")
+        netplay_campaign_level = std::string(argv[i]);
       else
         netplay_result = std::string(argv[i]);
     }
     else if (arg == "--netplay-start-when" || arg == "--netplay-frames" ||
-             arg == "--netplay-pause-at" || arg == "--netplay-pause-ms")
+             arg == "--netplay-pause-at" || arg == "--netplay-pause-ms" ||
+             arg == "--netplay-campaign-at")
     {
       if (i + 1 >= argc)
         throw std::runtime_error(arg + " needs a number");
@@ -394,8 +405,14 @@ CommandLineArguments::parse_args(int argc, char** argv)
         netplay_frames = value;
       else if (arg == "--netplay-pause-at")
         netplay_pause_at = value;
+      else if (arg == "--netplay-campaign-at")
+        netplay_campaign_at = value;
       else
         netplay_pause_ms = value;
+    }
+    else if (arg == "--netplay-campaign-return")
+    {
+      netplay_campaign_return = true;
     }
     else if (arg == "--netplay-auto-ready")
     {

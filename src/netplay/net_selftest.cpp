@@ -276,6 +276,23 @@ test_protocol(Report& r)
   const auto cancel_back = decode_slot_cancel(cancel_bytes.data(), cancel_bytes.size());
   r.check(cancel_back && cancel_back->frame == 999 && cancel_back->peer_id == 4, "SLOT_CANCEL round-trips");
 
+  CampaignWorldmapMessage campaign;
+  campaign.worldmap_path = "levels/world1/worldmap.stwm";
+  campaign.worldmap_checksum = 0xDEADBEEF;
+  campaign.seed = 123456789;
+  campaign.input_delay = 3;
+  campaign.slots = { { 0, 2 }, { 7, 1 } };
+  const auto campaign_bytes = encode(campaign);
+  const auto campaign_back = decode_campaign_worldmap(campaign_bytes.data(), campaign_bytes.size());
+  r.check(campaign_back && campaign_back->worldmap_path == campaign.worldmap_path &&
+            campaign_back->worldmap_checksum == campaign.worldmap_checksum &&
+            campaign_back->seed == campaign.seed &&
+            campaign_back->input_delay == campaign.input_delay &&
+            campaign_back->slots.size() == 2 &&
+            campaign_back->slots[0].peer_id == 0 && campaign_back->slots[0].local_players == 2 &&
+            campaign_back->slots[1].peer_id == 7 && campaign_back->slots[1].local_players == 1,
+          "CAMPAIGN_WORLDMAP round-trips");
+
   CatchUpFailedMessage failed;
   failed.reason = "checksum mismatch";
   const auto failed_bytes = encode(failed);

@@ -20,6 +20,10 @@
 
 class GameSession;
 
+namespace worldmap {
+class WorldMap;
+} // namespace worldmap
+
 namespace netplay {
 
 /**
@@ -33,6 +37,12 @@ namespace netplay {
  * Two machines with the same checksum at the same step are in sync.
  */
 uint64_t compute_state_hash(const GameSession& session);
+
+/**
+ * A checksum of the shared worldmap state during a campaign: Tux's position
+ * and direction plus each level's solved/perfect flags.
+ */
+uint64_t compute_worldmap_hash(const worldmap::WorldMap& worldmap);
 
 /** Human-readable dump of the same state, for finding what diverged. */
 std::string describe_state(const GameSession& session);

@@ -92,6 +92,10 @@ public:
   bool netplay_selftest;
   // Automated LAN game (for tests): see NetGame::Automation.
   std::optional<std::string> netplay_level;
+  std::optional<std::string> netplay_campaign;
+  std::optional<std::string> netplay_campaign_level;
+  std::optional<int> netplay_campaign_at;
+  bool netplay_campaign_return;
   std::optional<int> netplay_start_when;
   bool netplay_auto_ready;
   bool netplay_auto_join;

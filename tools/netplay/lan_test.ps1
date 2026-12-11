@@ -34,6 +34,7 @@ if (-not $Exe) { $Exe = Join-Path $root "build\Release\supertux2.exe" }
 $data = Join-Path $root "data"
 $work = Join-Path $root "build\netplay-test"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+. (Join-Path $PSScriptRoot "netplay_test_lib.ps1")
 
 function Start-Copy([string]$name, [string[]]$extra, [string]$geometry) {
   $result = Join-Path $work "lan-$name.result.txt"
@@ -48,10 +49,16 @@ function Start-Copy([string]$name, [string[]]$extra, [string]$geometry) {
 
 $machines = 1 + $Clients
 $copies = @()
+$logMark = Get-NetplayLogMark
 $hostArgs = @("--netplay-host", "--netplay-level", $Level, "--netplay-start-when", $machines)
 if ($PauseAt -gt 0) { $hostArgs += @("--netplay-pause-at", $PauseAt, "--netplay-pause-ms", $PauseMs) }
 $copies += Start-Copy "Host" $hostArgs "1024x600"
-Start-Sleep -Seconds 2
+Write-Host "Waiting for the host to listen on UDP $Port..."
+if (-not (Wait-NetplayLog $logMark "hosting on UDP port $Port" 120)) {
+  Write-Host "The host never started listening on port $Port."
+  foreach ($c in $copies) { Stop-NetplayProcess $c.Process }
+  exit 1
+}
 for ($i = 1; $i -le $Clients; $i++) {
   if ($FakeDesyncAt -gt 0 -and $i -eq 1) { $env:SUPERTUX_NETPLAY_FAKE_DESYNC = "$FakeDesyncAt" } else { Remove-Item Env:SUPERTUX_NETPLAY_FAKE_DESYNC -ErrorAction SilentlyContinue }
   $clientArgs = @("--netplay-join", "127.0.0.1", "--netplay-auto-ready")
@@ -65,7 +72,7 @@ foreach ($c in $copies) {
   $left = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalSeconds)
   if (-not $c.Process.WaitForExit($left * 1000)) {
     Write-Host "   $($c.Name) did not finish in time; stopping it"
-    $c.Process.Kill()
+    Stop-NetplayProcess $c.Process
   }
 }
 

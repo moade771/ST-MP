@@ -209,6 +209,8 @@ NetLobbyMenu::NetLobbyMenu(Kind kind) :
       add_hl();
       add_entry(MNID_CHOOSE_LEVEL, "Choose level...");
       add_entry(MNID_START, "Start game");
+      add_entry(MNID_CHOOSE_CAMPAIGN, "Host a campaign...")
+        .set_help("Everyone follows the host around a worldmap; level coins carry over");
       add_hl();
       add_textfield("Chat", &m_chat);
       add_entry(MNID_SEND, "Send message");
@@ -264,6 +266,10 @@ NetLobbyMenu::menu_action(MenuItem& item)
   {
     case MNID_CHOOSE_LEVEL:
       MenuManager::instance().push_menu(std::make_unique<NetWorldMenu>());
+      break;
+
+    case MNID_CHOOSE_CAMPAIGN:
+      MenuManager::instance().push_menu(std::make_unique<NetCampaignMenu>());
       break;
 
     case MNID_START:
@@ -394,6 +400,68 @@ NetLevelMenu::menu_action(MenuItem& item)
   // Back to the lobby menu (past the level set list).
   MenuManager::instance().pop_menu();
   MenuManager::instance().pop_menu();
+}
+
+// -------------------------------------------------------- NetCampaignMenu
+
+NetCampaignMenu::NetCampaignMenu() :
+  m_maps()
+{
+  add_label("Choose a campaign world");
+  add_hl();
+
+  char** files = PHYSFS_enumerateFiles("levels");
+  std::vector<std::string> names;
+  for (char** i = files; i && *i; ++i)
+    names.push_back(*i);
+  PHYSFS_freeList(files);
+  std::sort(names.begin(), names.end());
+
+  for (const auto& name : names)
+  {
+    const std::string dir = FileSystem::join("levels", name);
+    PHYSFS_Stat stat;
+    if (!PHYSFS_stat(dir.c_str(), &stat) || stat.filetype != PHYSFS_FILETYPE_DIRECTORY)
+      continue;
+
+    const std::string worldmap = FileSystem::join(dir, "worldmap.stwm");
+    PHYSFS_Stat map_stat;
+    if (!PHYSFS_stat(worldmap.c_str(), &map_stat) || map_stat.filetype != PHYSFS_FILETYPE_REGULAR)
+      continue;
+
+    std::string title = name;
+    try
+    {
+      if (auto world = World::from_directory(dir))
+        if (!world->get_title().empty())
+          title = world->get_title();
+    }
+    catch (const std::exception&)
+    {
+      // No info file: still offer it, under its folder name.
+    }
+
+    add_entry(static_cast<int>(m_maps.size()), title);
+    m_maps.emplace_back(worldmap, title);
+  }
+
+  if (m_maps.empty())
+    add_inactive("No worldmaps found");
+
+  add_hl();
+  add_back("Back");
+}
+
+void
+NetCampaignMenu::menu_action(MenuItem& item)
+{
+  const int id = item.get_id();
+  if (id < 0 || id >= static_cast<int>(m_maps.size()))
+    return;
+  if (!NetGame::get().begin_campaign(m_maps[static_cast<size_t>(id)].first))
+    return;
+  // The worldmap screen is on top now; put the lobby menu away.
+  MenuManager::instance().clear_menu_stack();
 }
 
 // --------------------------------------------------------- NetGameMenu

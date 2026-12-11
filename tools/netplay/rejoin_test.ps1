@@ -20,6 +20,7 @@ if (-not $Exe) { $Exe = Join-Path $root "build\Release\supertux2.exe" }
 $data = Join-Path $root "data"
 $work = Join-Path $root "build\netplay-test"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+. (Join-Path $PSScriptRoot "netplay_test_lib.ps1")
 
 function Start-Copy([string]$name, [string]$resultName, [string[]]$extra, [string]$geometry, [int]$frames = $Frames) {
   $result = Join-Path $work "rejoin-$resultName.result.txt"
@@ -33,14 +34,20 @@ function Start-Copy([string]$name, [string]$resultName, [string[]]$extra, [strin
 }
 
 Write-Host "Starting the host and the client..."
+$logMark = Get-NetplayLogMark
 $hostCopy = Start-Copy "Host" "Host" @("--netplay-host", "--netplay-level", $Level, "--netplay-start-when", 2) "1024x600"
-Start-Sleep -Seconds 2
+Write-Host "Waiting for the host to listen on UDP $Port..."
+if (-not (Wait-NetplayLog $logMark "hosting on UDP port $Port" 120)) {
+  Write-Host "The host never started listening on port $Port."
+  Stop-NetplayProcess $hostCopy.Process
+  exit 1
+}
 $leaver = Start-Copy "Client1" "Leaver" @("--netplay-join", "127.0.0.1", "--netplay-auto-ready") "1100x650" -frames $LeaveAt
 
 Write-Host "Waiting for the client to leave at frame $LeaveAt..."
 if (-not $leaver.Process.WaitForExit(120000)) {
   Write-Host "   the leaving client did not quit in time; stopping it"
-  $leaver.Process.Kill()
+  Stop-NetplayProcess $leaver.Process
 }
 Start-Sleep -Seconds 2
 
@@ -53,7 +60,7 @@ foreach ($c in $copies) {
   $left = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalSeconds)
   if (-not $c.Process.WaitForExit($left * 1000)) {
     Write-Host "   $($c.Name) did not finish in time; stopping it"
-    $c.Process.Kill()
+    Stop-NetplayProcess $c.Process
   }
 }
 

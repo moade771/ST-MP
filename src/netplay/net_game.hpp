@@ -64,10 +64,11 @@ public:
   {
     NONE,        ///< No session
     LOBBY,       ///< In a session, choosing a level / getting ready (or connecting)
+    CAMPAIGN,    ///< Host-driven worldmap campaign: the worldmap is running
     STARTING,    ///< Level loaded, waiting for its screen to come up
     CATCHING_UP, ///< Replaying the running game locally before joining it
     PLAYING,     ///< Lockstep game running
-    ENDING       ///< Game over, waiting to be back in the lobby
+    ENDING       ///< Game over, waiting to be back in the lobby/worldmap
   };
 
   struct LobbyPeer
@@ -83,6 +84,10 @@ public:
   struct Automation
   {
     std::string level;              ///< Host: pick this level
+    std::string campaign_worldmap;  ///< Host: start a campaign on this worldmap instead of a level
+    std::string campaign_level;     ///< Host: enter this level once the campaign worldmap is up
+    uint32_t campaign_level_at = 0; ///< Host: at this worldmap frame (0 = as soon as possible)
+    bool campaign_return = false;   ///< Report once a campaign level ends and the worldmap is back
     int start_when_machines = 0;    ///< Host: start once this many machines are in and ready
     bool auto_ready = false;        ///< Client: mark ready as soon as we have the level
     bool auto_join_game = false;    ///< Client: ask to join a game already running
@@ -109,12 +114,15 @@ public:
   bool join(const std::string& address, uint16_t port, const std::string& name);
   /** Leave the session (and any game in progress). */
   void leave();
+  /** Release everything before the process exits (screens are already gone). */
+  void shutdown();
 
   Phase get_phase() const { return m_phase; }
   bool in_session() const { return m_phase != Phase::NONE; }
   bool in_game() const {
-    return m_phase == Phase::STARTING || m_phase == Phase::CATCHING_UP ||
-           m_phase == Phase::PLAYING;
+    return m_campaign ||
+           m_phase == Phase::STARTING || m_phase == Phase::CATCHING_UP ||
+           m_phase == Phase::PLAYING || m_phase == Phase::CAMPAIGN;
   }
   bool is_catching_up() const { return m_phase == Phase::CATCHING_UP; }
   bool is_host() const;
@@ -153,6 +161,12 @@ public:
   bool can_start(std::string* why = nullptr) const;
   /** Host: start the game for everyone. */
   bool start_game();
+  /** Host: begin a host-driven worldmap campaign with this worldmap. */
+  bool begin_campaign(const std::string& worldmap_path);
+  /** Host: start the next campaign level from the worldmap. */
+  void start_campaign_level(const std::string& level_path);
+  /** True while a campaign (worldmap or one of its levels) is running. */
+  bool is_campaign() const { return m_campaign; }
   void send_chat(const std::string& text);
   const std::deque<std::string>& get_log() const { return m_log; }
   /** Changes whenever something shown in the lobby changes. */
@@ -198,6 +212,8 @@ private:
   LevelStatus check_level(const std::string& path, uint32_t checksum) const;
 
   // Game internals
+  void setup_player_controllers();
+  void enter_campaign(const CampaignWorldmapMessage& msg);
   void begin_game(const StartMessage& start, bool catch_up = false,
                   uint32_t catch_up_target = 0, uint64_t catch_up_hash = 0);
   void end_game(const std::string& notice);
@@ -255,6 +271,9 @@ private:
   std::map<uint8_t, LobbyPeerState> m_lobby; ///< By peer id
   bool m_ready;                              ///< Client: our ready flag
   bool m_host_in_game;                       ///< Client: the host is playing a game
+  bool m_campaign;                           ///< A campaign (worldmap or one of its levels) is running
+  bool m_campaign_end_pending;               ///< Leaving a campaign: pop the worldmap once it is on top
+  bool m_campaign_return_pending;            ///< Test: report once the worldmap is back and settled
   bool m_join_requested;                     ///< Client: JOIN_GAME has been sent
   LevelStatus m_local_level_status;
 

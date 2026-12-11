@@ -16,6 +16,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gui/menu.hpp"
@@ -72,7 +73,8 @@ public:
   void sync();
 
 private:
-  enum { MNID_CHOOSE_LEVEL = 1, MNID_START, MNID_READY, MNID_SEND, MNID_LEAVE, MNID_JOIN_GAME };
+  enum { MNID_CHOOSE_LEVEL = 1, MNID_START, MNID_READY, MNID_SEND, MNID_LEAVE, MNID_JOIN_GAME,
+         MNID_CHOOSE_CAMPAIGN };
 
   Kind m_kind;
   bool m_ready;
@@ -111,6 +113,21 @@ private:
 private:
   NetLevelMenu(const NetLevelMenu&) = delete;
   NetLevelMenu& operator=(const NetLevelMenu&) = delete;
+};
+
+/** Host: pick a campaign worldmap (levels/<set>/worldmap.stwm). */
+class NetCampaignMenu final : public Menu
+{
+public:
+  NetCampaignMenu();
+  void menu_action(MenuItem& item) override;
+
+private:
+  std::vector<std::pair<std::string, std::string>> m_maps; // path, title
+
+private:
+  NetCampaignMenu(const NetCampaignMenu&) = delete;
+  NetCampaignMenu& operator=(const NetCampaignMenu&) = delete;
 };
 
 /** Escape during a LAN game. The host can pause everyone from here. */

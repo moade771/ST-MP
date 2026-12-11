@@ -729,4 +729,45 @@ decode_slot_cancel(const uint8_t* data, size_t size)
   return finish(*r, msg);
 }
 
+std::vector<uint8_t>
+encode(const CampaignWorldmapMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(MessageType::CAMPAIGN_WORLDMAP));
+  w.str(msg.worldmap_path);
+  w.u32(msg.worldmap_checksum);
+  w.u32(msg.seed);
+  w.u8(msg.input_delay);
+  w.u8(static_cast<uint8_t>(msg.slots.size()));
+  for (const auto& slot : msg.slots)
+  {
+    w.u8(slot.peer_id);
+    w.u8(slot.local_players);
+  }
+  return w.data();
+}
+
+std::optional<CampaignWorldmapMessage>
+decode_campaign_worldmap(const uint8_t* data, size_t size)
+{
+  auto r = open(data, size, MessageType::CAMPAIGN_WORLDMAP);
+  if (!r)
+    return std::nullopt;
+  CampaignWorldmapMessage msg;
+  msg.worldmap_path = r->str(MAX_LEVEL_PATH_LENGTH);
+  msg.worldmap_checksum = r->u32();
+  msg.seed = r->u32();
+  msg.input_delay = r->u8();
+  const uint8_t count = r->u8();
+  if (count > MAX_MACHINES)
+    return std::nullopt;
+  msg.slots.resize(count);
+  for (auto& slot : msg.slots)
+  {
+    slot.peer_id = r->u8();
+    slot.local_players = r->u8();
+  }
+  return finish(*r, std::move(msg));
+}
+
 } // namespace netplay

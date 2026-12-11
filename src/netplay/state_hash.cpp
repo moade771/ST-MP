@@ -26,6 +26,10 @@
 #include "supertux/moving_object.hpp"
 #include "supertux/player_status.hpp"
 #include "supertux/sector.hpp"
+#include "worldmap/level_tile.hpp"
+#include "worldmap/tux.hpp"
+#include "worldmap/worldmap.hpp"
+#include "worldmap/worldmap_sector.hpp"
 
 namespace netplay {
 
@@ -192,6 +196,32 @@ describe_state(const GameSession& session)
   visitor.m_out.precision(9);
   visit_state(session, visitor);
   return visitor.m_out.str();
+}
+
+uint64_t
+compute_worldmap_hash(const worldmap::WorldMap& worldmap)
+{
+  Hasher h;
+  const worldmap::WorldMapSector& sector = worldmap.get_sector();
+  const worldmap::Tux& tux = sector.get_tux();
+
+  const Vector pos = sector.get_tux_pos();
+  h.f32(pos.x);
+  h.f32(pos.y);
+
+  const Vector tile = tux.get_tile_pos();
+  h.i32(static_cast<int>(tile.x));
+  h.i32(static_cast<int>(tile.y));
+  h.i32(static_cast<int>(tux.m_back_direction));
+  h.i32(static_cast<int>(tux.get_last_stable_back_direction()));
+
+  for (const auto& level : sector.get_objects_by_type<worldmap::LevelTile>())
+  {
+    h.str(level.get_level_filename());
+    h.u32(level.is_solved() ? 1u : 0u);
+    h.u32(level.is_perfect() ? 1u : 0u);
+  }
+  return h.value();
 }
 
 } // namespace netplay

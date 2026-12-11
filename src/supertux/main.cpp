@@ -791,6 +791,10 @@ Main::launch_game(const CommandLineArguments& args)
       auto& net_game = netplay::NetGame::get();
       netplay::NetGame::Automation automation;
       automation.level = args.netplay_level.value_or("");
+      automation.campaign_worldmap = args.netplay_campaign.value_or("");
+      automation.campaign_level = args.netplay_campaign_level.value_or("");
+      automation.campaign_level_at = static_cast<uint32_t>(args.netplay_campaign_at.value_or(0));
+      automation.campaign_return = args.netplay_campaign_return;
       automation.start_when_machines = args.netplay_start_when.value_or(0);
       automation.auto_ready = args.netplay_auto_ready;
       automation.auto_join_game = args.netplay_auto_join;

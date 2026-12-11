@@ -595,7 +595,14 @@ ScreenManager::handle_screen_switch()
             break;
 
           case Action::QUIT_ACTION:
-            m_screen_stack.clear();
+            // Tear the screens down from the top, like pop_screen() does.
+            // Objects lower in the stack (e.g. a worldmap) can be referenced
+            // by screens above them, and leave() releases scripting state.
+            while (!m_screen_stack.empty())
+            {
+              m_screen_stack.back()->leave();
+              m_screen_stack.pop_back();
+            }
             current_screen = nullptr;
             quit_action_triggered = true;
             break;
@@ -778,4 +785,8 @@ ScreenManager::run()
     loop_iter();
   }
 #endif
+
+  // All screens are gone now. Release netplay state that depends on globals
+  // (the savegame holds Squirrel tables, which must die before the VM).
+  netplay::NetGame::get().shutdown();
 }

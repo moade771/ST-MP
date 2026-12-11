@@ -211,6 +211,16 @@ struct SlotCancelMessage
   uint8_t peer_id = 0;
 };
 
+/** Host -> clients: load and drive this worldmap (the campaign map). */
+struct CampaignWorldmapMessage
+{
+  std::string worldmap_path;   ///< PhysFS path to the .stwm worldmap
+  uint32_t worldmap_checksum = 0;
+  uint32_t seed = 0;           ///< RNG seed shared by the campaign
+  uint8_t input_delay = 3;
+  std::vector<GameSlot> slots; ///< Machines in player order
+};
+
 struct CatchUpFailedMessage
 {
   std::string reason;
@@ -242,6 +252,7 @@ std::vector<uint8_t> encode(const CatchUpReadyMessage& msg);
 std::vector<uint8_t> encode(const SlotAddMessage& msg);
 std::vector<uint8_t> encode(const SlotAddAckMessage& msg);
 std::vector<uint8_t> encode(const SlotCancelMessage& msg);
+std::vector<uint8_t> encode(const CampaignWorldmapMessage& msg);
 
 std::optional<LobbyStateMessage> decode_lobby_state(const uint8_t* data, size_t size);
 std::optional<ReadyMessage> decode_ready(const uint8_t* data, size_t size);
@@ -263,6 +274,7 @@ std::optional<CatchUpReadyMessage> decode_catchup_ready(const uint8_t* data, siz
 std::optional<SlotAddMessage> decode_slot_add(const uint8_t* data, size_t size);
 std::optional<SlotAddAckMessage> decode_slot_add_ack(const uint8_t* data, size_t size);
 std::optional<SlotCancelMessage> decode_slot_cancel(const uint8_t* data, size_t size);
+std::optional<CampaignWorldmapMessage> decode_campaign_worldmap(const uint8_t* data, size_t size);
 
 /** Most historical frames in one CATCHUP_DATA packet. */
 constexpr size_t MAX_CATCHUP_BATCH = 256;

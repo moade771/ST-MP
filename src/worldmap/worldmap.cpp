@@ -21,6 +21,7 @@
 #include "audio/sound_manager.hpp"
 #include "gui/menu_manager.hpp"
 #include "gui/mousecursor.hpp"
+#include "netplay/net_game.hpp"
 #include "physfs/util.hpp"
 #include "supertux/constants.hpp"
 #include "supertux/fadetoblack.hpp"
@@ -129,6 +130,12 @@ WorldMap::load(const std::string& filename, Savegame& savegame,
 void
 WorldMap::setup()
 {
+  // Netplay campaign: a level just ended, so turn the worldmap back into the
+  // shared, host-driven screen. (On the first setup the phase is CAMPAIGN and
+  // this is a no-op.)
+  if (netplay::NetGame::get().is_campaign())
+    netplay::NetGame::get().on_back_in_lobby();
+
   MenuManager::instance().clear_menu_stack();
 
   load_state();
@@ -201,7 +208,7 @@ WorldMap::process_input(const Controller& controller)
     m_enter_level = false;
 
   if (controller.pressed(Control::ACTION) && !m_in_level &&
-      !Editor::current())
+      !Editor::current() && !netplay::NetGame::get().is_campaign())
   {
     MenuManager::instance().clear_menu_stack();
     ScreenManager::current()->push_screen(std::make_unique<WorldSelect>(m_map_filename),
@@ -219,7 +226,8 @@ WorldMap::process_input(const Controller& controller)
   }
 
   if (controller.pressed_any(Control::START, Control::ESCAPE) &&
-      !(m_in_world_select || m_in_level))
+      !(m_in_world_select || m_in_level) &&
+      !netplay::NetGame::get().is_campaign())
   {
     on_menu_button_press(MenuStorage::WORLDMAP_MENU);
   }

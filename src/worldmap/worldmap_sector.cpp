@@ -26,6 +26,7 @@
 #include "object/display_effect.hpp"
 #include "object/music_object.hpp"
 #include "object/tilemap.hpp"
+#include "netplay/net_game.hpp"
 #include "physfs/ifile_stream.hpp"
 #include "squirrel/squirrel_environment.hpp"
 #include "supertux/constants.hpp"
@@ -357,6 +358,18 @@ WorldMapSector::update(float dt_sec)
           Vector shrinkpos = Vector(level_->get_pos().x + 16 - m_camera->get_offset().x,
                                     level_->get_pos().y +  8 - m_camera->get_offset().y);
           std::string levelfile = m_parent.m_levels_path + level_->get_level_filename();
+
+          // Netplay campaign: every machine saw the same host input reach this
+          // tile, so all of them would open the level. Instead, only the host
+          // starts it; the START message makes everyone (host included) load
+          // it through the netplay game session, so it is played lockstep.
+          if (netplay::NetGame::get().is_campaign())
+          {
+            m_parent.m_in_level = true;
+            if (netplay::NetGame::get().is_host())
+              netplay::NetGame::get().start_campaign_level(levelfile);
+            return;
+          }
 
           auto game_session = std::make_unique<GameSession>(levelfile, m_parent.get_savegame(), &level_->get_statistics());
           if (m_parent.m_really_enter_level)

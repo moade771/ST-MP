@@ -21,6 +21,7 @@ if (-not $Exe) { $Exe = Join-Path $root "build\Release\supertux2.exe" }
 $data = Join-Path $root "data"
 $work = Join-Path $root "build\netplay-test"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+. (Join-Path $PSScriptRoot "netplay_test_lib.ps1")
 
 function Start-Copy([string]$name, [string[]]$extra, [string]$geometry) {
   $result = Join-Path $work "join-$name.result.txt"
@@ -35,9 +36,22 @@ function Start-Copy([string]$name, [string[]]$extra, [string]$geometry) {
 
 Write-Host "Starting the host and the first client..."
 $copies = @()
+$logMark = Get-NetplayLogMark
 $copies += Start-Copy "Host" @("--netplay-host", "--netplay-level", $Level, "--netplay-start-when", 2) "1024x600"
-Start-Sleep -Seconds 2
+Write-Host "Waiting for the host to listen on UDP $Port..."
+if (-not (Wait-NetplayLog $logMark "hosting on UDP port $Port" 120)) {
+  Write-Host "The host never started listening on port $Port."
+  foreach ($c in $copies) { Stop-NetplayProcess $c.Process }
+  exit 1
+}
 $copies += Start-Copy "Client1" @("--netplay-join", "127.0.0.1", "--netplay-auto-ready") "1100x650"
+
+Write-Host "Waiting for the level to load..."
+if (-not (Wait-NetplayLog $logMark "Game started with 2 player\(s\)" 300)) {
+  Write-Host "The host and the first client never started the level."
+  foreach ($c in $copies) { Stop-NetplayProcess $c.Process }
+  exit 1
+}
 
 Write-Host "Letting the game run for $JoinAfterSeconds seconds..."
 Start-Sleep -Seconds $JoinAfterSeconds
@@ -50,7 +64,7 @@ foreach ($c in $copies) {
   $left = [int][Math]::Max(1, ($deadline - (Get-Date)).TotalSeconds)
   if (-not $c.Process.WaitForExit($left * 1000)) {
     Write-Host "   $($c.Name) did not finish in time; stopping it"
-    $c.Process.Kill()
+    Stop-NetplayProcess $c.Process
   }
 }
 

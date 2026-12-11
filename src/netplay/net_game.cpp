@@ -49,6 +49,7 @@
 #include "video/font.hpp"
 #include "video/layer.hpp"
 #include "video/video_system.hpp"
+#include "worldmap/worldmap.hpp"
 
 namespace netplay {
 
@@ -136,6 +137,9 @@ NetGame::NetGame() :
   m_lobby(),
   m_ready(false),
   m_host_in_game(false),
+  m_campaign(false),
+  m_campaign_end_pending(false),
+  m_campaign_return_pending(false),
   m_join_requested(false),
   m_local_level_status(LevelStatus::UNKNOWN),
   m_start(),
@@ -243,6 +247,26 @@ NetGame::join(const std::string& address, uint16_t port, const std::string& name
 }
 
 void
+NetGame::shutdown()
+{
+  // Called from ScreenManager::run() after every screen is gone. Releasing
+  // the savegame here keeps its Squirrel tables from outliving the VM.
+  m_game_session = nullptr;
+  m_controllers.clear();
+  m_savegame.reset();
+  if (m_session)
+  {
+    m_session->close();
+    m_session.reset();
+  }
+  m_responder.stop();
+  m_finder.stop();
+  m_phase = Phase::NONE;
+  m_campaign = false;
+  m_campaign_end_pending = false;
+}
+
+void
 NetGame::leave()
 {
   if (in_game())
@@ -302,6 +326,8 @@ NetGame::reset_lobby()
   m_lobby.clear();
   m_ready = false;
   m_host_in_game = false;
+  m_campaign = false;
+  m_campaign_end_pending = false;
   m_join_requested = false;
   m_local_level_status = LevelStatus::UNKNOWN;
   m_notice.clear();
@@ -503,6 +529,170 @@ NetGame::start_game()
   return true;
 }
 
+bool
+NetGame::begin_campaign(const std::string& worldmap_path)
+{
+  if (!is_host() || !is_connected() || m_phase != Phase::LOBBY || !m_session)
+    return false;
+
+  const auto checksum = file_checksum(worldmap_path);
+  if (!checksum)
+  {
+    add_log("Could not read worldmap '" + worldmap_path + "'.");
+    return false;
+  }
+
+  std::random_device device;
+  CampaignWorldmapMessage msg;
+  msg.worldmap_path = worldmap_path;
+  msg.worldmap_checksum = *checksum;
+  msg.seed = ((device() ^ static_cast<uint32_t>(std::time(nullptr))) & 0x7FFFFFFFu) | 1u;
+  msg.input_delay = INPUT_DELAY;
+  for (const auto& p : m_session->get_peers())
+    msg.slots.push_back({ p.info.id, p.info.local_players });
+
+  m_campaign = true;
+  m_level_path = worldmap_path;
+  m_level_checksum = *checksum;
+  m_level_title = worldmap_path;
+
+  m_session->broadcast(CHANNEL_CONTROL, encode(msg));
+  m_session->flush();
+  enter_campaign(msg);
+  return true;
+}
+
+void
+NetGame::enter_campaign(const CampaignWorldmapMessage& msg)
+{
+  InputManager* input = InputManager::current();
+  ScreenManager* screens = ScreenManager::current();
+  if (!input || !screens || !m_session)
+    return;
+
+  const uint8_t self = m_session->get_local_id();
+  int base = 0;
+  int count = -1;
+  int total = 0;
+  for (const auto& slot : msg.slots)
+  {
+    total += slot.local_players;
+    if (count < 0)
+    {
+      if (slot.peer_id == self)
+        count = slot.local_players;
+      else
+        base += slot.local_players;
+    }
+  }
+  if (count < 0)
+  {
+    add_log("The host started a campaign without us.");
+    return;
+  }
+
+  m_campaign = true;
+  m_campaign_end_pending = false;
+  m_slots = msg.slots;
+  m_total_players = total;
+  m_local_base = base;
+  m_local_count = count;
+  m_input_delay = msg.input_delay;
+
+  m_frame = 0;
+  m_frames.clear();
+  m_history.clear();
+  m_dropped.clear();
+  m_pending_inputs.clear();
+  m_game_joins.clear();
+  m_reconnect_coins.clear();
+  m_hashes.clear();
+  m_peer_hashes.clear();
+  m_hashes_compared = 0;
+  m_player_coins.assign(static_cast<size_t>(m_total_players), 0);
+  m_stalled = false;
+  m_paused = false;
+  m_pause_detail.clear();
+  m_notice.clear();
+  m_game_was_ended = false;
+  m_automation_finishing = false;
+  m_result_written = false;
+  m_queued_join_peer.reset();
+  m_pending_slot_add.reset();
+  m_slot_acks.clear();
+  m_catchup_active = false;
+  m_catchup_replaying = false;
+
+  setup_player_controllers();
+
+  for (uint32_t f = 0; f < m_input_delay; ++f)
+  {
+    m_frames[f] = std::vector<uint32_t>(static_cast<size_t>(m_total_players), 0);
+    if (is_host())
+      m_history[f] = m_frames[f];
+  }
+
+  m_bot_rng.seed(12345u + self);
+  m_bot_held.assign(static_cast<size_t>(m_local_count), 0);
+  m_bot_timer.assign(static_cast<size_t>(m_local_count), 0);
+
+  set_sync_mode(true);
+  apply_viewport_change();
+  m_saved_game_time = g_game_time;
+  g_game_time = 0.0f;
+  gameRandom.seed(static_cast<int>(msg.seed));
+  graphicsRandom.seed(0);
+
+  m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(), "netplay");
+  m_savegame->get_player_status().reset(m_total_players);
+
+  m_session->set_patient(true);
+  m_session->set_accepting_joins(false);
+  m_phase = Phase::CAMPAIGN;
+
+  try
+  {
+    screens->push_screen(std::make_unique<worldmap::WorldMap>(msg.worldmap_path, *m_savegame));
+  }
+  catch (const std::exception& err)
+  {
+    add_log("Could not load the campaign worldmap: " + std::string(err.what()));
+    m_notice = "The campaign worldmap could not be loaded.";
+    m_campaign = false;
+    m_phase = m_session ? Phase::LOBBY : Phase::NONE;
+    return;
+  }
+
+  add_log("Campaign started: " + msg.worldmap_path);
+  touch();
+}
+
+void
+NetGame::start_campaign_level(const std::string& level_path)
+{
+  if (!is_host() || !m_session || m_phase != Phase::CAMPAIGN)
+    return;
+
+  const auto checksum = file_checksum(level_path);
+  if (!checksum)
+  {
+    add_log("Could not read level '" + level_path + "'.");
+    return;
+  }
+
+  std::random_device device;
+  StartMessage start;
+  start.seed = ((device() ^ static_cast<uint32_t>(std::time(nullptr))) & 0x7FFFFFFFu) | 1u;
+  start.level_path = level_path;
+  start.level_checksum = *checksum;
+  start.input_delay = INPUT_DELAY;
+  start.slots = m_slots;
+
+  m_session->broadcast(CHANNEL_CONTROL, encode(start));
+  m_session->flush();
+  begin_game(start);
+}
+
 void
 NetGame::send_chat(const std::string& text)
 {
@@ -568,6 +758,20 @@ NetGame::stop_search()
 void
 NetGame::pump()
 {
+  // Ending a campaign: wait until its worldmap is the top screen, then pop it
+  // (once per frame, so its leave() gets a chance to save the map state).
+  if (m_campaign_end_pending && ScreenManager::current())
+  {
+    auto& stack = ScreenManager::current()->get_screen_stack();
+    if (!stack.empty())
+    {
+      if (dynamic_cast<worldmap::WorldMap*>(stack.back().get()))
+        ScreenManager::current()->pop_screen();
+      else if (!dynamic_cast<GameSession*>(stack.back().get()))
+        m_campaign_end_pending = false;
+    }
+  }
+
   if (m_finder.is_running() && m_finder.poll() && m_search_listener)
     m_search_listener();
 
@@ -640,6 +844,42 @@ NetGame::pump()
     host_broadcast_catch_up_status(false);
     add_log("Everyone is ready. The new player appears shortly.");
     touch();
+  }
+
+  // A stall longer than a couple of seconds is a bug; make it diagnosable.
+  if (m_stalled && m_phase == Phase::PLAYING && !m_paused &&
+      m_frames.count(m_frame) == 0)
+  {
+    static auto last_stall_log = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_stall_start >= std::chrono::seconds(2) &&
+        now - last_stall_log >= std::chrono::seconds(2))
+    {
+      last_stall_log = now;
+      log_warning << "Netplay: STALL self=" << static_cast<int>(m_session->get_local_id())
+                  << (is_host() ? " (host)" : " (client)")
+                  << " frame=" << m_frame << " phase=" << static_cast<int>(m_phase)
+                  << " players=" << m_total_players
+                  << " paused=" << (m_paused ? 1 : 0)
+                  << " have_frame=" << (m_frames.count(m_frame) ? 1 : 0)
+                  << " pending_add="
+                  << (m_pending_slot_add ? static_cast<int>(m_pending_slot_add->frame) : -1)
+                  << " catchup=" << (m_catchup_active ? 1 : 0)
+                  << " replaying=" << (m_catchup_replaying ? 1 : 0) << std::endl;
+      if (is_host())
+      {
+        const auto pending = m_pending_inputs.find(m_frame);
+        for (const auto& slot : m_slots)
+        {
+          const bool have = pending != m_pending_inputs.end() &&
+                            pending->second.count(slot.peer_id) != 0;
+          log_warning << "Netplay:   input from peer " << static_cast<int>(slot.peer_id)
+                      << " (" << peer_name(slot.peer_id) << "): " << (have ? "yes" : "no")
+                      << (is_dropped(slot.peer_id, m_frame) ? " (dropped)" : "")
+                      << std::endl;
+        }
+      }
+    }
   }
 }
 
@@ -838,8 +1078,14 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
 
     case MessageType::START:
       if (auto msg = decode_start(data.data(), data.size()))
-        if (m_phase == Phase::LOBBY)
+        if (m_phase == Phase::LOBBY || m_phase == Phase::CAMPAIGN)
           begin_game(*msg);
+      break;
+
+    case MessageType::CAMPAIGN_WORLDMAP:
+      if (auto msg = decode_campaign_worldmap(data.data(), data.size()))
+        if (m_phase == Phase::LOBBY)
+          enter_campaign(*msg);
       break;
 
     case MessageType::CATCHUP_BEGIN:
@@ -986,6 +1232,32 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
 // ---------------------------------------------------------------- game
 
 void
+NetGame::setup_player_controllers()
+{
+  InputManager* input = InputManager::current();
+  if (!input)
+    return;
+
+  // Keep the Controller objects alive across campaign levels: the worldmap
+  // Tux holds a reference to controller 0, and destroying it out from under
+  // the (still loaded) worldmap would leave a dangling reference.
+  const bool fresh = m_controllers.size() != static_cast<size_t>(m_total_players);
+  if (fresh)
+  {
+    m_saved_num_users = input->get_num_users();
+    m_controllers.clear();
+    for (int i = 0; i < m_total_players; ++i)
+      m_controllers.push_back(std::make_unique<Controller>());
+  }
+
+  input->force_num_users(m_total_players);
+  std::vector<Controller*> routed;
+  for (auto& controller : m_controllers)
+    routed.push_back(controller.get());
+  input->set_player_controllers(routed);
+}
+
+void
 NetGame::begin_game(const StartMessage& start, bool catch_up,
                     uint32_t catch_up_target, uint64_t catch_up_hash)
 {
@@ -1082,6 +1354,8 @@ NetGame::begin_game(const StartMessage& start, bool catch_up,
   m_catchup_join_index = 0;
   m_catchup_coins.clear();
 
+  setup_player_controllers();
+
   // The first frames have no inputs yet: nobody pressed anything.
   for (uint32_t f = 0; f < m_input_delay; ++f)
   {
@@ -1094,22 +1368,8 @@ NetGame::begin_game(const StartMessage& start, bool catch_up,
   m_bot_held.assign(static_cast<size_t>(m_local_count), 0);
   m_bot_timer.assign(static_cast<size_t>(m_local_count), 0);
 
-  // One player per slot. Players read these controllers; the physical
-  // keyboard and pads keep driving the local users' controllers, which we
-  // only read.
   // Every machine is about to load the level without answering the network.
   m_session->set_patient(true);
-
-  m_saved_num_users = input->get_num_users();
-  input->force_num_users(m_total_players);
-  m_controllers.clear();
-  std::vector<Controller*> routed;
-  for (int i = 0; i < m_total_players; ++i)
-  {
-    m_controllers.push_back(std::make_unique<Controller>());
-    routed.push_back(m_controllers.back().get());
-  }
-  input->set_player_controllers(routed);
 
   const auto t0 = std::chrono::steady_clock::now();
   auto ms_since = [](std::chrono::steady_clock::time_point t) {
@@ -1128,8 +1388,14 @@ NetGame::begin_game(const StartMessage& start, bool catch_up,
 
   // A world name, because an empty one means "title screen", where only the
   // first player is created. Nothing is saved under it.
-  m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(), "netplay");
-  m_savegame->get_player_status().reset(m_total_players);
+  if (!m_savegame)
+    m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(), "netplay");
+  // In a campaign the coins/tuxdolls carry over between levels, so only
+  // reset the player status when we are not resuming a campaign.
+  if (!m_campaign)
+    m_savegame->get_player_status().reset(m_total_players);
+
+  log_warning << "Netplay: loading level " << start.level_path << std::endl;
 
   try
   {
@@ -1181,7 +1447,16 @@ NetGame::end_game(const std::string& notice)
   m_pending_slot_add.reset();
   m_slot_acks.clear();
   m_join_status_active = false;
+  m_campaign_return_pending = false;
   write_result("ENDED: " + notice);
+
+  // Ending a campaign also tears down its worldmap. The screen is popped by
+  // pump() once it is on top, so its leave() and destructor run normally.
+  if (m_campaign)
+  {
+    m_campaign = false;
+    m_campaign_end_pending = true;
+  }
 
   MenuManager::instance().clear_menu_stack();
   if (m_game_session && ScreenManager::current())
@@ -1206,6 +1481,55 @@ NetGame::on_back_in_lobby()
 void
 NetGame::restore_after_game()
 {
+  if (m_campaign)
+  {
+    // A campaign level ended: the worldmap is back on top. Keep the campaign
+    // savegame (coins/tuxdolls/progress carry over) and resume driving the
+    // worldmap from frame 0; the worldmap itself keeps its state. Reuse the
+    // controller objects, because the worldmap Tux references controller 0.
+    setup_player_controllers();
+
+    set_sync_mode(true);
+    apply_viewport_change();
+    g_game_time = m_saved_game_time + std::max(0.0f, g_game_time);
+
+    m_game_session = nullptr;
+    if (m_session)
+      m_session->set_patient(false);
+    m_frames.clear();
+    m_history.clear();
+    m_pending_inputs.clear();
+    m_game_joins.clear();
+    m_reconnect_coins.clear();
+    m_hashes.clear();
+    m_peer_hashes.clear();
+    m_dropped.clear();
+    m_stalled = false;
+    m_paused = false;
+    m_pause_detail.clear();
+    m_join_requested = false;
+    m_queued_join_peer.reset();
+    m_pending_slot_add.reset();
+    m_slot_acks.clear();
+    clear_catch_up_state();
+
+    m_frame = 0;
+    for (uint32_t f = 0; f < m_input_delay; ++f)
+    {
+      m_frames[f] = std::vector<uint32_t>(static_cast<size_t>(m_total_players), 0);
+      if (is_host())
+        m_history[f] = m_frames[f];
+    }
+
+    m_campaign_end_pending = false;
+    m_phase = Phase::CAMPAIGN;
+    m_ready = false;
+    if (m_automation.campaign_return)
+      m_campaign_return_pending = true;
+    touch();
+    return;
+  }
+
   if (InputManager* input = InputManager::current())
   {
     input->set_player_controllers({});
@@ -1363,6 +1687,10 @@ NetGame::bot_mask(int local_index)
     held &= ~bit(Control::ACTION);
   else if (roll(100) < 3)
     held |= bit(Control::ACTION);
+  // On the campaign worldmap the bot only walks around; the automation
+  // decides when to enter the next level.
+  if (m_phase == Phase::CAMPAIGN)
+    held &= ~(bit(Control::JUMP) | bit(Control::ACTION));
   return held;
 }
 
@@ -1372,9 +1700,22 @@ NetGame::host_add_input(uint8_t peer_id, uint32_t frame, const std::vector<uint3
   if (frame < m_frame || frame > m_frame + MAX_FRAMES_AHEAD || m_frames.count(frame))
     return;
 
+  int expected_masks = 0;
   const auto slot = std::find_if(m_slots.begin(), m_slots.end(),
                                  [peer_id](const GameSlot& s) { return s.peer_id == peer_id; });
-  if (slot == m_slots.end() || masks.size() != slot->local_players)
+  if (slot != m_slots.end())
+  {
+    expected_masks = slot->local_players;
+  }
+  else if (m_pending_slot_add && m_pending_slot_add->peer_id == peer_id &&
+           frame >= m_pending_slot_add->frame)
+  {
+    // The new machine starts sending as soon as it applies the addition, which
+    // can be a little before we have applied it here. Keep those first inputs
+    // instead of dropping them; it will not send them again.
+    expected_masks = m_pending_slot_add->local_players;
+  }
+  if (expected_masks <= 0 || masks.size() != static_cast<size_t>(expected_masks))
     return;
 
   if (is_dropped(peer_id, frame))
@@ -1512,7 +1853,11 @@ NetGame::host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash)
     return;
   }
   if (ours->second != hash)
+  {
+    log_warning << "Netplay: checksum at frame " << frame << " is " << ours->second
+                << " here but " << hash << " on " << peer_name(peer_id) << std::endl;
     on_desync(frame, peer_name(peer_id));
+  }
   else
     ++m_hashes_compared;
 }
@@ -1574,6 +1919,19 @@ NetGame::can_step()
     }
     return true;
   }
+  else if (m_phase == Phase::CAMPAIGN)
+  {
+    // Hold every step until the worldmap screen is up, so all machines start
+    // frame 0 from the same worldmap state.
+    ScreenManager* screens = ScreenManager::current();
+    worldmap::WorldMap* worldmap = worldmap::WorldMap::current();
+    if (!screens || !worldmap || !screens->is_top_screen(worldmap) || screens->has_pending_actions())
+      return false;
+
+    if (m_automation.max_frames > 0 && m_frame >= m_automation.max_frames)
+      return false;
+    return m_frames.count(m_frame) != 0;
+  }
   else if (m_phase != Phase::PLAYING)
     return true;
 
@@ -1605,7 +1963,7 @@ NetGame::can_step()
 void
 NetGame::before_step()
 {
-  if (m_phase != Phase::PLAYING && !m_catchup_replaying)
+  if (m_phase != Phase::PLAYING && m_phase != Phase::CAMPAIGN && !m_catchup_replaying)
     return;
 
   if (m_catchup_replaying)
@@ -1668,41 +2026,67 @@ NetGame::before_step()
 void
 NetGame::after_step()
 {
-  if (m_phase != Phase::PLAYING && !m_catchup_replaying)
+  if (m_phase != Phase::PLAYING && m_phase != Phase::CAMPAIGN && !m_catchup_replaying)
     return;
 
-  if (m_frame % HASH_INTERVAL == 0 && m_game_session && m_game_session->has_current_sector() && !m_catchup_replaying)
+  if (m_frame % HASH_INTERVAL == 0 && !m_catchup_replaying)
   {
-    uint64_t hash = compute_state_hash(*m_game_session);
-    // Test aid: SUPERTUX_NETPLAY_FAKE_DESYNC=N makes a client report a wrong
-    // checksum from frame N on, to check that desyncs are caught.
-    static const char* fake_desync = std::getenv("SUPERTUX_NETPLAY_FAKE_DESYNC");
-    if (fake_desync && !is_host() && m_frame >= static_cast<uint32_t>(std::atoi(fake_desync)))
-      hash ^= 1;
-    if (is_host())
+    // Levels hash the game state; the campaign worldmap has its own state.
+    bool have_hash = false;
+    uint64_t hash = 0;
+    if (m_phase == Phase::CAMPAIGN && worldmap::WorldMap::current() != nullptr)
     {
-      m_hashes[m_frame] = hash;
-      const auto early = m_peer_hashes.find(m_frame);
-      if (early != m_peer_hashes.end())
-      {
-        const auto arrivals = early->second;
-        m_peer_hashes.erase(early);
-        for (const auto& [peer, theirs] : arrivals)
-          host_check_hash(peer, m_frame, theirs);
-      }
-      while (!m_hashes.empty() && m_hashes.begin()->first + HASH_HISTORY < m_frame)
-        m_hashes.erase(m_hashes.begin());
+      hash = compute_worldmap_hash(*worldmap::WorldMap::current());
+      have_hash = true;
     }
-    else
+    else if (m_game_session && m_game_session->has_current_sector())
     {
-      HashMessage msg;
-      msg.frame = m_frame;
-      msg.hash = hash;
-      m_session->send_to_host(CHANNEL_GAME, encode(msg));
+      hash = compute_state_hash(*m_game_session);
+      have_hash = true;
+    }
+
+    if (have_hash)
+    {
+      // Test aid: when a test result file is set, write down the full level
+      // state of the first frame. Comparing the two machines' dumps shows
+      // exactly which object started out different.
+      if (m_frame == 0 && m_phase == Phase::PLAYING && m_game_session &&
+          m_game_session->has_current_sector() && !m_automation.result_file.empty())
+      {
+        std::ofstream dump(m_automation.result_file + ".frame0.txt", std::ios::trunc);
+        dump << "hash " << hash << "\n" << describe_state(*m_game_session);
+      }
+
+      // Test aid: SUPERTUX_NETPLAY_FAKE_DESYNC=N makes a client report a wrong
+      // checksum from frame N on, to check that desyncs are caught.
+      static const char* fake_desync = std::getenv("SUPERTUX_NETPLAY_FAKE_DESYNC");
+      if (fake_desync && !is_host() && m_frame >= static_cast<uint32_t>(std::atoi(fake_desync)))
+        hash ^= 1;
+      if (is_host())
+      {
+        m_hashes[m_frame] = hash;
+        const auto early = m_peer_hashes.find(m_frame);
+        if (early != m_peer_hashes.end())
+        {
+          const auto arrivals = early->second;
+          m_peer_hashes.erase(early);
+          for (const auto& [peer, theirs] : arrivals)
+            host_check_hash(peer, m_frame, theirs);
+        }
+        while (!m_hashes.empty() && m_hashes.begin()->first + HASH_HISTORY < m_frame)
+          m_hashes.erase(m_hashes.begin());
+      }
+      else
+      {
+        HashMessage msg;
+        msg.frame = m_frame;
+        msg.hash = hash;
+        m_session->send_to_host(CHANNEL_GAME, encode(msg));
+      }
     }
   }
 
-  if (m_phase != Phase::PLAYING && !m_catchup_replaying)
+  if (m_phase != Phase::PLAYING && m_phase != Phase::CAMPAIGN && !m_catchup_replaying)
     return; // A desync was found just now.
 
   m_frames.erase(m_frame);
@@ -1891,8 +2275,9 @@ NetGame::draw_overlay(DrawingContext& context) const
 void
 NetGame::run_automation()
 {
-  const Automation& a = m_automation;
-  if (a.result_file.empty() && a.level.empty() && !a.auto_ready && !a.auto_join_game &&
+  Automation& a = m_automation;
+  if (a.result_file.empty() && a.level.empty() && a.campaign_worldmap.empty() &&
+      a.campaign_level.empty() && !a.auto_ready && !a.auto_join_game &&
       a.start_when_machines <= 0 && a.pause_at == 0)
     return;
 
@@ -1900,11 +2285,25 @@ NetGame::run_automation()
   {
     if (is_host())
     {
-      if (!a.level.empty() && m_level_path != a.level)
-        select_level(a.level);
-      if (a.start_when_machines > 0 && m_session->get_peers().size() >= static_cast<size_t>(a.start_when_machines) &&
-          can_start())
-        start_game();
+      if (!a.campaign_worldmap.empty())
+      {
+        if (a.start_when_machines <= 0 ||
+            m_session->get_peers().size() >= static_cast<size_t>(a.start_when_machines))
+        {
+          const std::string worldmap = a.campaign_worldmap;
+          a.campaign_worldmap.clear();
+          begin_campaign(worldmap);
+        }
+      }
+      else
+      {
+        if (!a.level.empty() && m_level_path != a.level)
+          select_level(a.level);
+        if (a.start_when_machines > 0 &&
+            m_session->get_peers().size() >= static_cast<size_t>(a.start_when_machines) &&
+            can_start())
+          start_game();
+      }
     }
     else if (a.auto_ready && !m_ready && m_local_level_status == LevelStatus::OK)
     {
@@ -1913,6 +2312,40 @@ NetGame::run_automation()
     if (!is_host() && a.auto_join_game && m_host_in_game && !m_join_requested)
     {
       request_join_game();
+    }
+  }
+
+  if (m_phase == Phase::CAMPAIGN && is_host() && !a.campaign_level.empty() &&
+      m_frame >= a.campaign_level_at)
+  {
+    ScreenManager* screens = ScreenManager::current();
+    worldmap::WorldMap* worldmap = worldmap::WorldMap::current();
+    if (screens && worldmap && screens->is_top_screen(worldmap) && !screens->has_pending_actions())
+    {
+      const std::string level = a.campaign_level;
+      a.campaign_level.clear();
+      start_campaign_level(level);
+    }
+  }
+
+  // Campaign level-end test: wait until the worldmap is back on top and a few
+  // of its frames were hashed, then report and quit.
+  if (a.campaign_return && m_campaign_return_pending && m_phase == Phase::CAMPAIGN &&
+      m_frame >= 60 && !m_automation_finishing)
+  {
+    ScreenManager* screens = ScreenManager::current();
+    worldmap::WorldMap* worldmap = worldmap::WorldMap::current();
+    if (screens && worldmap && screens->is_top_screen(worldmap) && !screens->has_pending_actions())
+    {
+      m_automation_finishing = true;
+      m_automation_done_at = std::chrono::steady_clock::now();
+      if (is_host())
+        write_result("VERIFIED: campaign level ended, worldmap back at frame " +
+                     std::to_string(m_frame) + ", " + std::to_string(m_hashes_compared) +
+                     " checksums matched");
+      else
+        write_result("FINISHED: campaign level ended, worldmap back at frame " +
+                     std::to_string(m_frame));
     }
   }
 
@@ -1933,13 +2366,9 @@ NetGame::run_automation()
   {
     m_automation_finishing = true;
     m_automation_done_at = std::chrono::steady_clock::now();
-  }
 
-  if (m_automation_finishing)
-  {
-    // Give the last checksums time to arrive, then report and quit.
-    if (std::chrono::steady_clock::now() - m_automation_done_at < std::chrono::seconds(2))
-      return;
+    // Report right away: another machine may quit first and close the session,
+    // and the test result must not depend on who wins that race.
     // How many Tuxes are in the level, so tests see every machine took part.
     int players = 0;
     if (m_game_session && m_game_session->has_current_sector())
@@ -1950,7 +2379,8 @@ NetGame::run_automation()
     for (size_t i = 0; i < m_player_coins.size(); ++i)
       coins += (i ? "/" : "") + std::to_string(m_player_coins[i]);
     const std::string tail = ", " + std::to_string(players) + " players in the level" +
-                             (coins.empty() ? "" : ", coins " + coins);
+                             (coins.empty() ? "" : ", coins " + coins) +
+                             (m_campaign ? ", campaign" : "");
     const std::string pause = is_host()
       ? ((a.pause_at > 0 && m_automation_pause_done) ? ", pause tested" : "")
       : (m_saw_pause ? ", pause seen" : "");
@@ -1959,6 +2389,13 @@ NetGame::run_automation()
                    " checksums matched" + tail + pause);
     else
       write_result("FINISHED: " + std::to_string(m_frame) + " frames" + tail + pause);
+  }
+
+  if (m_automation_finishing)
+  {
+    // Give the last checksums and messages a moment to arrive, then quit.
+    if (std::chrono::steady_clock::now() - m_automation_done_at < std::chrono::seconds(2))
+      return;
     m_automation_finishing = false;
     m_automation = Automation();
     if (ScreenManager::current())
