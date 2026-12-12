@@ -7,6 +7,7 @@
 #
 param(
   [string]$Exe = "",
+  [string]$Data = "",
   [string]$Worldmap = "levels/world1/worldmap.stwm",
   [string]$Level = "levels/world1/into_stars.stl",
   [int]$Frames = 900,
@@ -18,7 +19,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 if (-not $Exe) { $Exe = Join-Path $root "build\Release\supertux2.exe" }
-$data = Join-Path $root "data"
+if (-not $Data) { $Data = Join-Path $root "data" }
+$data = (Resolve-Path $Data).Path
 $work = Join-Path $root "build\netplay-test"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 . (Join-Path $PSScriptRoot "netplay_test_lib.ps1")

@@ -38,6 +38,10 @@ class DrawingContext;
 class GameSession;
 class Savegame;
 
+namespace worldmap {
+class WorldMap;
+} // namespace worldmap
+
 namespace netplay {
 
 /**
@@ -183,6 +187,8 @@ public:
   void leave_game();
   /** Called by the lobby screen when it comes back on top after a game. */
   void on_back_in_lobby();
+  /** Called by the worldmap just before it saves its state as a level covers it. */
+  void on_worldmap_leave(worldmap::WorldMap& worldmap);
   /** Draws "waiting for..." and similar over the game. */
   void draw_overlay(DrawingContext& context) const;
 
@@ -213,6 +219,8 @@ private:
 
   // Game internals
   void setup_player_controllers();
+  /** Release every button, so a new screen does not start with the previous one's input. */
+  void clear_player_controls();
   void enter_campaign(const CampaignWorldmapMessage& msg);
   void begin_game(const StartMessage& start, bool catch_up = false,
                   uint32_t catch_up_target = 0, uint64_t catch_up_hash = 0);
@@ -229,7 +237,12 @@ private:
   void draw_scores(DrawingContext& context) const;
   void draw_name_tags(DrawingContext& context) const;
   void draw_recent_messages(DrawingContext& context) const;
-  void host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash);
+  struct PeerHash
+  {
+    uint64_t hash = 0;
+    bool worldmap = false;
+  };
+  void host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash, bool is_worldmap);
   void on_desync(uint32_t frame, const std::string& who);
   void run_automation();
   void write_result(const std::string& text);
@@ -274,6 +287,10 @@ private:
   bool m_campaign;                           ///< A campaign (worldmap or one of its levels) is running
   bool m_campaign_end_pending;               ///< Leaving a campaign: pop the worldmap once it is on top
   bool m_campaign_return_pending;            ///< Test: report once the worldmap is back and settled
+  bool m_campaign_worldmap_pending;          ///< Client: snap the map Tux when the level covers it
+  float m_campaign_worldmap_x;               ///< Host's map Tux tile when the level started
+  float m_campaign_worldmap_y;
+  uint8_t m_campaign_worldmap_back;
   bool m_join_requested;                     ///< Client: JOIN_GAME has been sent
   LevelStatus m_local_level_status;
 
@@ -293,7 +310,7 @@ private:
   std::vector<CatchUpJoin> m_game_joins;                    ///< Host: joins after frame 0
   std::map<std::string, std::vector<uint32_t>> m_reconnect_coins; ///< Host
   std::map<uint32_t, uint64_t> m_hashes;                  ///< Ours, by frame
-  std::map<uint32_t, std::map<uint8_t, uint64_t>> m_peer_hashes; ///< Host: clients' early arrivals
+  std::map<uint32_t, std::map<uint8_t, PeerHash>> m_peer_hashes; ///< Host: clients' early arrivals
   uint32_t m_hashes_compared;
   std::vector<std::unique_ptr<Controller>> m_controllers;
   std::unique_ptr<Savegame> m_savegame;

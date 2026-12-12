@@ -86,6 +86,13 @@ struct StartMessage
   uint32_t level_checksum = 0;
   uint8_t input_delay = 0;     ///< Frames between pressing a button and it taking effect
   std::vector<GameSlot> slots; ///< Machines in player order
+  /// Host's worldmap Tux state when a campaign level starts. The client snaps
+  /// its own map Tux here before the worldmap saves its state, so both
+  /// machines return to the same map after the level.
+  bool has_worldmap_state = false;
+  float worldmap_tile_x = 0.0f;
+  float worldmap_tile_y = 0.0f;
+  uint8_t worldmap_back = 0;
 };
 
 /** A machine's buttons for its own players, for one frame. */
@@ -106,6 +113,10 @@ struct HashMessage
 {
   uint32_t frame = 0;
   uint64_t hash = 0;
+  /// True when this hashes the campaign worldmap instead of a level. The
+  /// worldmap and a level both start at frame 0, so the tag keeps checksums
+  /// from the screen we just left out of the new screen's comparisons.
+  bool worldmap = false;
 };
 
 struct GameEndMessage

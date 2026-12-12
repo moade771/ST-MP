@@ -49,6 +49,7 @@
 #include "video/font.hpp"
 #include "video/layer.hpp"
 #include "video/video_system.hpp"
+#include "worldmap/tux.hpp"
 #include "worldmap/worldmap.hpp"
 
 namespace netplay {
@@ -140,6 +141,10 @@ NetGame::NetGame() :
   m_campaign(false),
   m_campaign_end_pending(false),
   m_campaign_return_pending(false),
+  m_campaign_worldmap_pending(false),
+  m_campaign_worldmap_x(0.0f),
+  m_campaign_worldmap_y(0.0f),
+  m_campaign_worldmap_back(0),
   m_join_requested(false),
   m_local_level_status(LevelStatus::UNKNOWN),
   m_start(),
@@ -593,6 +598,7 @@ NetGame::enter_campaign(const CampaignWorldmapMessage& msg)
 
   m_campaign = true;
   m_campaign_end_pending = false;
+  m_campaign_worldmap_pending = false;
   m_slots = msg.slots;
   m_total_players = total;
   m_local_base = base;
@@ -624,6 +630,7 @@ NetGame::enter_campaign(const CampaignWorldmapMessage& msg)
   m_catchup_replaying = false;
 
   setup_player_controllers();
+  clear_player_controls();
 
   for (uint32_t f = 0; f < m_input_delay; ++f)
   {
@@ -687,6 +694,20 @@ NetGame::start_campaign_level(const std::string& level_path)
   start.level_checksum = *checksum;
   start.input_delay = INPUT_DELAY;
   start.slots = m_slots;
+
+  // Remember where the host's Tux stood on the worldmap when the level
+  // started. The client's map Tux may have walked a few steps further while
+  // waiting for this message; snap it back before the worldmap saves its
+  // state, otherwise the two machines return to different map positions.
+  if (worldmap::WorldMap::current() != nullptr)
+  {
+    const worldmap::Tux& tux = worldmap::WorldMap::current()->get_sector().get_tux();
+    const Vector stable = tux.get_last_stable_tile_pos();
+    start.has_worldmap_state = true;
+    start.worldmap_tile_x = stable.x;
+    start.worldmap_tile_y = stable.y;
+    start.worldmap_back = static_cast<uint8_t>(tux.get_last_stable_back_direction());
+  }
 
   m_session->broadcast(CHANNEL_CONTROL, encode(start));
   m_session->flush();
@@ -979,7 +1000,7 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
       case MessageType::HASH:
         if (auto msg = decode_hash(data.data(), data.size()))
           if (in_game())
-            host_check_hash(from, msg->frame, msg->hash);
+            host_check_hash(from, msg->frame, msg->hash, msg->worldmap);
         break;
 
       case MessageType::JOIN_GAME:
@@ -1238,9 +1259,8 @@ NetGame::setup_player_controllers()
   if (!input)
     return;
 
-  // Keep the Controller objects alive across campaign levels: the worldmap
-  // Tux holds a reference to controller 0, and destroying it out from under
-  // the (still loaded) worldmap would leave a dangling reference.
+  // Keep the Controller objects alive across campaign levels, so the routed
+  // player slots keep their identity while the worldmap stays loaded.
   const bool fresh = m_controllers.size() != static_cast<size_t>(m_total_players);
   if (fresh)
   {
@@ -1255,6 +1275,19 @@ NetGame::setup_player_controllers()
   for (auto& controller : m_controllers)
     routed.push_back(controller.get());
   input->set_player_controllers(routed);
+}
+
+void
+NetGame::clear_player_controls()
+{
+  // Screens can step before the next frame's input is applied. Without this,
+  // the first step after a transition would still see the previous screen's
+  // buttons.
+  for (auto& controller : m_controllers)
+  {
+    for (int c = 0; c < static_cast<int>(Control::CONTROLCOUNT); ++c)
+      controller->set_control(static_cast<Control>(c), false);
+  }
 }
 
 void
@@ -1355,6 +1388,7 @@ NetGame::begin_game(const StartMessage& start, bool catch_up,
   m_catchup_coins.clear();
 
   setup_player_controllers();
+  clear_player_controls();
 
   // The first frames have no inputs yet: nobody pressed anything.
   for (uint32_t f = 0; f < m_input_delay; ++f)
@@ -1385,6 +1419,23 @@ NetGame::begin_game(const StartMessage& start, bool catch_up,
   g_game_time = 0.0f;
   gameRandom.seed(static_cast<int>(start.seed));
   graphicsRandom.seed(0);
+
+  // In a campaign the host owns the worldmap Tux. If our copy walked ahead
+  // while the start message was in flight, put it back where the host was
+  // before the worldmap's leave() saves the state for the return trip.
+  if (m_campaign && !is_host() && start.has_worldmap_state)
+  {
+    m_campaign_worldmap_pending = true;
+    m_campaign_worldmap_x = start.worldmap_tile_x;
+    m_campaign_worldmap_y = start.worldmap_tile_y;
+    m_campaign_worldmap_back = start.worldmap_back;
+    if (worldmap::WorldMap::current() != nullptr)
+    {
+      worldmap::Tux& tux = worldmap::WorldMap::current()->get_sector().get_tux();
+      tux.sync_state(Vector(start.worldmap_tile_x, start.worldmap_tile_y),
+                     static_cast<worldmap::Direction>(start.worldmap_back));
+    }
+  }
 
   // A world name, because an empty one means "title screen", where only the
   // first player is created. Nothing is saved under it.
@@ -1479,6 +1530,21 @@ NetGame::on_back_in_lobby()
 }
 
 void
+NetGame::on_worldmap_leave(worldmap::WorldMap& worldmap)
+{
+  if (!m_campaign || is_host() || !m_campaign_worldmap_pending)
+    return;
+
+  // The client's map Tux may have kept walking after the start message (the
+  // level screen can take a while to appear). Snap it back to the host's
+  // pre-level state one last time, then let the worldmap save that state.
+  worldmap::Tux& tux = worldmap.get_sector().get_tux();
+  tux.sync_state(Vector(m_campaign_worldmap_x, m_campaign_worldmap_y),
+                 static_cast<worldmap::Direction>(m_campaign_worldmap_back));
+  m_campaign_worldmap_pending = false;
+}
+
+void
 NetGame::restore_after_game()
 {
   if (m_campaign)
@@ -1486,8 +1552,9 @@ NetGame::restore_after_game()
     // A campaign level ended: the worldmap is back on top. Keep the campaign
     // savegame (coins/tuxdolls/progress carry over) and resume driving the
     // worldmap from frame 0; the worldmap itself keeps its state. Reuse the
-    // controller objects, because the worldmap Tux references controller 0.
+    // controller objects across the transition.
     setup_player_controllers();
+    clear_player_controls();
 
     set_sync_mode(true);
     apply_viewport_change();
@@ -1522,6 +1589,7 @@ NetGame::restore_after_game()
     }
 
     m_campaign_end_pending = false;
+    m_campaign_worldmap_pending = false;
     m_phase = Phase::CAMPAIGN;
     m_ready = false;
     if (m_automation.campaign_return)
@@ -1842,14 +1910,23 @@ NetGame::remove_dropped_players()
 }
 
 void
-NetGame::host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash)
+NetGame::host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash, bool is_worldmap)
 {
+  // The worldmap and a level both start at frame 0 (and use the same frame
+  // numbers). A checksum that was sent just before entering a level must not
+  // be compared with the level's state, or the transition looks like a
+  // desync. Ignore hashes from the screen we are no longer on; the peer's
+  // next checksum for this screen will be checked normally.
+  const bool our_worldmap = (m_phase == Phase::CAMPAIGN);
+  if (is_worldmap != our_worldmap)
+    return;
+
   const auto ours = m_hashes.find(frame);
   if (ours == m_hashes.end())
   {
     // We have not simulated that frame yet (or it is too old to check).
     if (frame >= m_frame)
-      m_peer_hashes[frame][peer_id] = hash;
+      m_peer_hashes[frame][peer_id] = PeerHash{ hash, is_worldmap };
     return;
   }
   if (ours->second != hash)
@@ -1963,6 +2040,15 @@ NetGame::can_step()
 void
 NetGame::before_step()
 {
+  // The screen manager can run several logical steps in one rendered frame,
+  // while pump() only gets one chance per frame. A slot addition scheduled
+  // for a step inside that batch must be applied here, before the step reads
+  // the frame and samples local input. Otherwise the joining machine can run
+  // past the addition with the old player count, send an input of the wrong
+  // size (which the host drops), and the game stalls forever.
+  if (m_pending_slot_add && m_frame >= m_pending_slot_add->frame)
+    apply_pending_slot_add();
+
   if (m_phase != Phase::PLAYING && m_phase != Phase::CAMPAIGN && !m_catchup_replaying)
     return;
 
@@ -2029,7 +2115,12 @@ NetGame::after_step()
   if (m_phase != Phase::PLAYING && m_phase != Phase::CAMPAIGN && !m_catchup_replaying)
     return;
 
-  if (m_frame % HASH_INTERVAL == 0 && !m_catchup_replaying)
+  // Frame 0 of the worldmap is a transition frame: the host may already be
+  // moving Tux into the first level while the client is still on the map, so
+  // the two states legitimately differ for that one frame. The next worldmap
+  // checksum (frame 30) is in the steady state and is compared normally.
+  const bool worldmap_transition = (m_phase == Phase::CAMPAIGN && m_frame == 0);
+  if (m_frame % HASH_INTERVAL == 0 && !m_catchup_replaying && !worldmap_transition)
   {
     // Levels hash the game state; the campaign worldmap has its own state.
     bool have_hash = false;
@@ -2071,7 +2162,7 @@ NetGame::after_step()
           const auto arrivals = early->second;
           m_peer_hashes.erase(early);
           for (const auto& [peer, theirs] : arrivals)
-            host_check_hash(peer, m_frame, theirs);
+            host_check_hash(peer, m_frame, theirs.hash, theirs.worldmap);
         }
         while (!m_hashes.empty() && m_hashes.begin()->first + HASH_HISTORY < m_frame)
           m_hashes.erase(m_hashes.begin());
@@ -2081,6 +2172,7 @@ NetGame::after_step()
         HashMessage msg;
         msg.frame = m_frame;
         msg.hash = hash;
+        msg.worldmap = (m_phase == Phase::CAMPAIGN);
         m_session->send_to_host(CHANNEL_GAME, encode(msg));
       }
     }

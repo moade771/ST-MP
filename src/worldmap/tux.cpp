@@ -43,7 +43,6 @@ Tux::Tux(WorldMap* worldmap) :
   m_back_direction(),
   m_worldmap(worldmap),
   m_sprite(SpriteManager::current()->create(m_worldmap->get_savegame().get_player_status().worldmap_sprite)),
-  m_controller(InputManager::current()->get_controller()),
   m_input_direction(Direction::NONE),
   m_direction(Direction::NONE),
   m_initial_tile_pos(),
@@ -377,13 +376,18 @@ Tux::try_continue_walking(float dt_sec)
 void
 Tux::update_input_direction()
 {
-  if (m_controller.hold(Control::UP))
+  // The map Tux always acts for player 0 (the host's Tux in a LAN game).
+  // Look the controller up on every update instead of caching it: netplay
+  // sets up the routed controllers around the worldmap load, and a stale
+  // reference would keep reading an old/local controller after a level.
+  const Controller& controller = InputManager::current()->get_player_controller(0);
+  if (controller.hold(Control::UP))
     m_input_direction = Direction::NORTH;
-  else if (m_controller.hold(Control::DOWN))
+  else if (controller.hold(Control::DOWN))
     m_input_direction = Direction::SOUTH;
-  else if (m_controller.hold(Control::LEFT))
+  else if (controller.hold(Control::LEFT))
     m_input_direction = Direction::WEST;
-  else if (m_controller.hold(Control::RIGHT))
+  else if (controller.hold(Control::RIGHT))
     m_input_direction = Direction::EAST;
 }
 
@@ -400,8 +404,30 @@ Tux::update(float dt_sec)
 }
 
 void
+Tux::sync_state(const Vector& tile_pos, Direction back_direction)
+{
+  m_tile_pos = tile_pos;
+  m_last_stable_tile_pos = tile_pos;
+  m_last_level_tile_pos = tile_pos;
+  m_back_direction = back_direction;
+  m_last_stable_back_direction = back_direction;
+  m_last_level_back_direction = back_direction;
+  m_offset = 0.0f;
+  m_moving = false;
+  m_direction = Direction::NONE;
+  m_input_direction = Direction::NONE;
+}
+
+void
 Tux::setup()
 {
+  // A freshly set-up map Tux must not keep walking in a direction left over
+  // from before the screen was covered (e.g. after a netplay campaign level).
+  m_input_direction = Direction::NONE;
+  m_direction = Direction::NONE;
+  m_moving = false;
+  m_offset = 0.0f;
+
   // Set initial tile position, if provided
   if (m_initial_tile_pos != Vector())
     m_tile_pos = m_initial_tile_pos;

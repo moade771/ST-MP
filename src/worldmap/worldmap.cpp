@@ -156,6 +156,11 @@ WorldMap::setup()
 void
 WorldMap::leave()
 {
+  // Netplay campaign: before the level covers the map, put the client's Tux
+  // back where the host's Tux was when the level started, so both machines
+  // save (and later restore) the same map state.
+  if (netplay::NetGame::get().is_campaign())
+    netplay::NetGame::get().on_worldmap_leave(*this);
   save_state();
   m_sector->leave();
   MouseCursor::current()->set_visible(true);

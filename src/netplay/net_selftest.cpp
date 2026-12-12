@@ -180,10 +180,11 @@ test_protocol(Report& r)
   const auto frame_back = decode_frame(frame_bytes.data(), frame_bytes.size());
   r.check(frame_back && frame_back->frame == frame.frame && frame_back->masks == frame.masks, "FRAME round-trips");
 
-  HashMessage hash{ 90, 0xFEDCBA9876543210ull };
+  HashMessage hash{ 90, 0xFEDCBA9876543210ull, true };
   const auto hash_bytes = encode(hash);
   const auto hash_back = decode_hash(hash_bytes.data(), hash_bytes.size());
-  r.check(hash_back && hash_back->frame == 90 && hash_back->hash == hash.hash, "HASH round-trips (64-bit)");
+  r.check(hash_back && hash_back->frame == 90 && hash_back->hash == hash.hash &&
+          hash_back->worldmap, "HASH round-trips (64-bit, screen tag)");
 
   PauseMessage pause;
   pause.paused = true;
@@ -472,7 +473,9 @@ test_sessions(Report& r)
 
   Node nobody{ "nobody" };
   nobody.session.join("127.0.0.1", UNUSED_PORT, "Lost", 1);
-  pump({ &nobody }, [&] { return nobody.session.get_state() == NetSession::State::FAILED; }, 15000);
+  // The client keeps retrying a cold/slow host for a while (see
+  // NetSession::join), so allow more than the connect timeout here.
+  pump({ &nobody }, [&] { return nobody.session.get_state() == NetSession::State::FAILED; }, 25000);
   r.check(nobody.session.get_state() == NetSession::State::FAILED &&
           nobody.session.get_error().find("reach") != std::string::npos,
           "joining a port nobody hosts on fails with a clear error");

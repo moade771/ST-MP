@@ -22,8 +22,6 @@
 #include "sprite/sprite_ptr.hpp"
 #include "supertux/player_status.hpp"
 
-class Controller;
-
 namespace worldmap {
 
 class SpecialTile;
@@ -53,6 +51,9 @@ public:
   inline Vector get_tile_pos() const { return m_tile_pos; }
   inline void set_initial_pos(const Vector& pos) { m_initial_tile_pos = pos / 32.f; }
   inline void set_tile_pos(const Vector& pos) { m_tile_pos = pos; }
+
+  /** Snap the Tux to the state the host had when a campaign level started. */
+  void sync_state(const Vector& tile_pos, Direction back_direction);
 
   inline Vector get_last_stable_tile_pos() const { return m_last_stable_tile_pos; }
   inline void set_last_stable_tile_pos(const Vector& pos) { m_last_stable_tile_pos = pos; }
@@ -84,7 +85,6 @@ public:
 private:
   WorldMap* m_worldmap;
   SpritePtr m_sprite;
-  Controller& m_controller;
 
   Direction m_input_direction;
   Direction m_direction;

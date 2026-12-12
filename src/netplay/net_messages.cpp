@@ -94,6 +94,10 @@ write_start(ByteWriter& w, const StartMessage& msg)
   w.str(msg.level_path);
   w.u32(msg.level_checksum);
   w.u8(msg.input_delay);
+  w.u8(msg.has_worldmap_state ? 1 : 0);
+  w.u32(float_bits(msg.worldmap_tile_x));
+  w.u32(float_bits(msg.worldmap_tile_y));
+  w.u8(msg.worldmap_back);
   const size_t count = std::min<size_t>(msg.slots.size(), MAX_MACHINES);
   w.u8(static_cast<uint8_t>(count));
   for (size_t i = 0; i < count; ++i)
@@ -110,6 +114,10 @@ read_start(ByteReader& r, StartMessage& msg)
   msg.level_path = r.str(MAX_LEVEL_PATH_LENGTH);
   msg.level_checksum = r.u32();
   msg.input_delay = r.u8();
+  msg.has_worldmap_state = r.u8() != 0;
+  msg.worldmap_tile_x = bits_float(r.u32());
+  msg.worldmap_tile_y = bits_float(r.u32());
+  msg.worldmap_back = r.u8();
   const uint8_t count = r.u8();
   if (count == 0 || count > MAX_MACHINES)
     return false;
@@ -311,6 +319,7 @@ encode(const HashMessage& msg)
   w.u8(static_cast<uint8_t>(MessageType::HASH));
   w.u32(msg.frame);
   w.u64(msg.hash);
+  w.u8(msg.worldmap ? 1 : 0);
   return w.data();
 }
 
@@ -323,6 +332,7 @@ decode_hash(const uint8_t* data, size_t size)
   HashMessage msg;
   msg.frame = r->u32();
   msg.hash = r->u64();
+  msg.worldmap = r->u8() != 0;
   return finish(*r, msg);
 }
 

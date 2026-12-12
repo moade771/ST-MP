@@ -637,7 +637,10 @@ NetSession::join(const std::string& address_text, uint16_t port, const std::stri
   // resend is due (about 0.5, 1.5, 3.5, 7.5, 15.5 s after sending). A 3 s
   // limit therefore gives up on an unreachable host at about 3.5 s, rather
   // than ENet's default of up to 30 s. Raised once we are in (see WELCOME).
-  enet_peer_timeout(d.server, 0, 2000, 3000);
+  // A host that has just opened its lobby can take a few seconds to finish
+  // loading the screen before it services the network, so keep trying long
+  // enough to cover that instead of failing a join that would have worked.
+  enet_peer_timeout(d.server, 0, 5000, 15000);
 
   d.state = State::CONNECTING;
   log_warning << "Netplay: joining " << address_text << ":" << port << std::endl;
