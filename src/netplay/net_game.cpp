@@ -210,8 +210,8 @@ NetGame::NetGame() :
   m_bot_rng(),
   m_bot_held(),
   m_bot_timer(),
-  m_port_opener(),
-  m_port_state(PortOpener::State::OFF),
+  m_internet(),
+  m_internet_text(),
   m_responder(),
   m_finder(),
   m_automation(),
@@ -245,12 +245,24 @@ NetGame::host(uint16_t port, const std::string& name)
 bool
 NetGame::join(const std::string& address_text, uint16_t default_port, const std::string& name)
 {
+  const auto room = decode_room_code(address_text);
   const auto [address, port] = parse_host_address(address_text, default_port);
   leave();
   reset_lobby();
   m_session = std::make_unique<NetSession>();
   const int local_players = InputManager::current() ? InputManager::current()->get_num_users() : 1;
   m_phase = Phase::LOBBY;
+  if (room)
+  {
+    if (!m_session->prepare_join(name, local_players))
+    {
+      add_log(m_session->get_error());
+      return false;
+    }
+    m_internet.join_room(*room);
+    connect_internet();
+    return true;
+  }
   if (!m_session->join(address, port, name, local_players))
   {
     add_log(m_session->get_error());
@@ -263,18 +275,65 @@ NetGame::join(const std::string& address_text, uint16_t default_port, const std:
 void
 NetGame::set_internet(bool enabled)
 {
-  if (enabled && is_host() && is_connected())
-    m_port_opener.start(m_session->get_port());
+  if (!is_host())
+    return;
+  if (enabled && is_connected())
+  {
+    m_internet.open_room();
+    connect_internet();
+  }
   else
-    m_port_opener.stop();
-  m_port_state = m_port_opener.get_state();
+  {
+    m_internet.stop();
+    m_session->set_raw_handler(nullptr);
+  }
   touch();
+}
+
+void
+NetGame::connect_internet()
+{
+  m_internet_text.clear();
+  NetSession* session = m_session.get();
+  session->set_raw_handler([this, session](const RawAddress& from, const uint8_t* data, size_t size) {
+    return m_internet.receive(from, data, size, [session](const RawAddress& to, const std::vector<uint8_t>& packet) {
+      session->send_raw(to, packet);
+    });
+  });
+}
+
+void
+NetGame::update_internet()
+{
+  using State = InternetLink::State;
+  if (m_internet.get_state() == State::OFF)
+    return;
+
+  m_internet.update(m_session->get_local_port(), [this](const RawAddress& to, const std::vector<uint8_t>& packet) {
+    m_session->send_raw(to, packet);
+  });
+
+  const State state = m_internet.get_state();
+  const std::string text = m_internet.get_text();
+  if (text != m_internet_text)
+  {
+    m_internet_text = text;
+    add_log(text);
+  }
+
+  if (is_host())
+    return;
+  if (state == State::FOUND)
+    m_session->connect_to(m_internet.get_way());
+  else if (state == State::FAILED)
+    m_session->fail_join(text);
+  if (state == State::FOUND || state == State::FAILED)
+    m_internet.stop(); // The rest goes directly.
 }
 
 void
 NetGame::shutdown()
 {
-  m_port_opener.shutdown();
   // Called from ScreenManager::run() after every screen is gone. Releasing
   // the savegame here keeps its Squirrel tables from outliving the VM.
   m_game_session = nullptr;
@@ -285,6 +344,7 @@ NetGame::shutdown()
     m_session->close();
     m_session.reset();
   }
+  m_internet.shutdown();
   m_responder.stop();
   m_finder.stop();
   m_phase = Phase::NONE;
@@ -304,7 +364,7 @@ NetGame::leave()
     m_session.reset();
   }
   m_responder.stop();
-  m_port_opener.stop();
+  m_internet.stop();
 
   // During a game, restore_after_game() finishes the job once the game
   // screen is gone.
@@ -333,7 +393,8 @@ NetGame::get_status_text() const
   switch (m_session->get_state())
   {
     case NetSession::State::IDLE: return "Not connected";
-    case NetSession::State::CONNECTING: return "Connecting to the host...";
+    case NetSession::State::CONNECTING:
+      return m_internet.get_text().empty() ? "Connecting to the host..." : m_internet.get_text();
     case NetSession::State::CONNECTED:
       if (is_host())
         return "Hosting on UDP port " + std::to_string(m_session->get_port());
@@ -841,13 +902,7 @@ NetGame::pump()
   if (!m_session)
     return;
 
-  if (m_port_opener.get_state() != m_port_state)
-  {
-    m_port_state = m_port_opener.get_state();
-    const std::string text = m_port_opener.get_text();
-    if (!text.empty())
-      add_log(text);
-  }
+  update_internet();
 
   if (m_responder.is_running() && is_connected())
   {

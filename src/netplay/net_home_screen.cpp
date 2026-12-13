@@ -171,7 +171,7 @@ NetHomeScreen::draw(Compositor& compositor)
     const float l = join_panel.get_left() + 14.0f;
     const float r = join_panel.get_right() - 14.0f;
     float y = join_panel.get_top() + 10.0f;
-    m_ui.text(m_ui.small_font, "Got a join code or an address?", Vector(l + 2.0f, y), palette::DIM);
+    m_ui.text(m_ui.small_font, "Got a room code or an address?", Vector(l + 2.0f, y), palette::DIM);
     y += 19.0f;
     m_ui.text_field("address", Rectf(l, y, r - 92.0f, y + 34.0f), m_address, "ABCD-EFGH-JKM", 200,
                     [this] { if (!m_address.empty()) join(); }, NetUi::TYPING_GOES_HERE | NetUi::REPLACE);

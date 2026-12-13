@@ -16,10 +16,10 @@
 #include <config.h>
 
 #if defined(HAVE_ENET) && defined(HAVE_CURL)
-#  define NETPLAY_HAVE_UPNP
+#  define NETPLAY_HAVE_INTERNET
 #endif
 
-#ifdef NETPLAY_HAVE_UPNP
+#ifdef NETPLAY_HAVE_INTERNET
 #  ifdef _WIN32
 #    ifndef NOMINMAX
 #      define NOMINMAX
@@ -27,12 +27,12 @@
 #    ifndef WIN32_LEAN_AND_MEAN
 #      define WIN32_LEAN_AND_MEAN
 #    endif
-#  endif
-#  include <enet/enet.h>
-#  ifdef _WIN32
+#    include <winsock2.h>
 #    include <ws2tcpip.h>
 #  else
+#    include <arpa/inet.h>
 #    include <ifaddrs.h>
+#    include <netdb.h>
 #    include <netinet/in.h>
 #    include <sys/socket.h>
 #  endif
@@ -42,15 +42,10 @@
 #include "netplay/net_internet.hpp"
 
 #include <algorithm>
-#include <array>
-#include <atomic>
 #include <cctype>
-#include <chrono>
-#include <condition_variable>
-#include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <vector>
+#include <random>
 
 #include "netplay/enet_init.hpp"
 #include "util/log.hpp"
@@ -59,36 +54,15 @@ namespace netplay {
 
 namespace {
 
+using Bytes = std::vector<uint8_t>;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
 // No I, L, O or U: they look like 1, 1, 0 and V.
 const std::string CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-/** 48 bits of address and port, plus 7 check bits, 5 bits per character. */
-constexpr int CODE_LENGTH = 11;
-
-std::optional<std::array<uint8_t, 4>>
-parse_ipv4(const std::string& text)
-{
-  std::array<uint8_t, 4> out{};
-  size_t pos = 0;
-  for (size_t part = 0; part < 4; ++part)
-  {
-    int value = 0;
-    size_t digits = 0;
-    while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos])) && digits < 3)
-    {
-      value = value * 10 + (text[pos] - '0');
-      ++pos;
-      ++digits;
-    }
-    if (digits == 0 || value > 255)
-      return std::nullopt;
-    out[part] = static_cast<uint8_t>(value);
-    if (part < 3 && (pos >= text.size() || text[pos++] != '.'))
-      return std::nullopt;
-  }
-  if (pos != text.size())
-    return std::nullopt;
-  return out;
-}
+/** 53 random bits plus 7 check bits, 5 bits per character. */
+constexpr int CODE_LENGTH = 12;
+constexpr int ROOM_BITS = 53;
 
 uint64_t
 check_bits(uint64_t payload)
@@ -98,63 +72,84 @@ check_bits(uint64_t payload)
   return payload % 127;
 }
 
-} // namespace
+uint64_t
+random_bits()
+{
+  std::random_device device; // The system's secure generator.
+  return (static_cast<uint64_t>(device()) << 32) | (device() & 0xFFFFFFFFu);
+}
+
+void
+put(Bytes& out, uint64_t value, int bytes)
+{
+  for (int i = bytes - 1; i >= 0; --i)
+    out.push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+
+uint64_t
+get(const uint8_t* data, int bytes)
+{
+  uint64_t value = 0;
+  for (int i = 0; i < bytes; ++i)
+    value = (value << 8) | data[i];
+  return value;
+}
+
+Bytes
+to_bytes(const std::string& text)
+{
+  return Bytes(text.begin(), text.end());
+}
+
+Bytes
+to_bytes(const Digest& digest)
+{
+  return Bytes(digest.begin(), digest.end());
+}
 
 std::string
-encode_join_code(const std::string& address, uint16_t port)
+to_hex(const uint8_t* data, size_t size)
 {
-  const auto ip = parse_ipv4(address);
-  if (!ip)
-    return "";
-  uint64_t payload = 0;
-  for (const uint8_t byte : *ip)
-    payload = (payload << 8) | byte;
-  payload = (payload << 16) | port;
-  uint64_t bits = (payload << 7) | check_bits(payload);
-
-  std::string code(CODE_LENGTH, '0');
-  for (int i = CODE_LENGTH - 1; i >= 0; --i)
+  static const char* const DIGITS = "0123456789abcdef";
+  std::string out;
+  out.reserve(size * 2);
+  for (size_t i = 0; i < size; ++i)
   {
-    code[static_cast<size_t>(i)] = CODE_ALPHABET[bits & 31];
-    bits >>= 5;
+    out += DIGITS[data[i] >> 4];
+    out += DIGITS[data[i] & 15];
   }
-  return code.substr(0, 4) + "-" + code.substr(4, 4) + "-" + code.substr(8);
-}
-
-std::optional<HostAddress>
-decode_join_code(const std::string& code)
-{
-  uint64_t bits = 0;
-  int count = 0;
-  for (const char raw : code)
-  {
-    if (raw == '-' || raw == ' ')
-      continue;
-    char c = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
-    if (c == 'O')
-      c = '0';
-    else if (c == 'I' || c == 'L')
-      c = '1';
-    const size_t value = CODE_ALPHABET.find(c);
-    if (value == std::string::npos || ++count > CODE_LENGTH)
-      return std::nullopt;
-    bits = (bits << 5) | value;
-  }
-  if (count != CODE_LENGTH)
-    return std::nullopt;
-
-  const uint64_t payload = bits >> 7;
-  if ((bits & 127) != check_bits(payload))
-    return std::nullopt;
-
-  HostAddress out;
-  out.port = static_cast<uint16_t>(payload & 0xFFFF);
-  if (out.port == 0)
-    return std::nullopt;
-  for (int shift = 40; shift >= 16; shift -= 8)
-    out.host += (out.host.empty() ? "" : ".") + std::to_string((payload >> shift) & 255);
   return out;
 }
+
+std::optional<Bytes>
+from_hex(const std::string& text)
+{
+  if (text.size() % 2 != 0)
+    return std::nullopt;
+  Bytes out;
+  out.reserve(text.size() / 2);
+  int high = 0;
+  for (size_t i = 0; i < text.size(); ++i)
+  {
+    const char c = text[i];
+    int value;
+    if (c >= '0' && c <= '9')
+      value = c - '0';
+    else if (c >= 'a' && c <= 'f')
+      value = c - 'a' + 10;
+    else
+      return std::nullopt;
+    if (i % 2 == 0)
+      high = value;
+    else
+      out.push_back(static_cast<uint8_t>(high * 16 + value));
+  }
+  return out;
+}
+
+} // namespace
+
+// ------------------------------------------------------ Codes and addresses
 
 HostAddress
 parse_host_address(const std::string& text, uint16_t default_port)
@@ -163,9 +158,6 @@ parse_host_address(const std::string& text, uint16_t default_port)
   if (first == std::string::npos)
     return { "", default_port };
   const std::string trimmed = text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
-
-  if (const auto code = decode_join_code(trimmed))
-    return *code;
 
   const size_t colon = trimmed.rfind(':');
   if (colon != std::string::npos && colon + 1 < trimmed.size() && trimmed.size() - colon <= 6 &&
@@ -179,181 +171,482 @@ parse_host_address(const std::string& text, uint16_t default_port)
   return { trimmed, default_port };
 }
 
-bool
-is_public_address(const std::string& address)
+uint64_t
+make_room()
 {
-  const auto ip = parse_ipv4(address);
-  if (!ip)
-    return false;
-  const uint8_t a = (*ip)[0];
-  const uint8_t b = (*ip)[1];
-  return !(a == 0 || a == 10 || a == 127 || a >= 224 ||
-           (a == 172 && b >= 16 && b <= 31) ||
-           (a == 192 && b == 168) ||
-           (a == 169 && b == 254) ||
-           (a == 100 && b >= 64 && b <= 127)); // Shared by many customers of a provider.
+  return random_bits() >> (64 - ROOM_BITS);
 }
 
-// ---------------------------------------------------------- PortOpener
+std::string
+encode_room_code(uint64_t room)
+{
+  uint64_t bits = (room << 7) | check_bits(room);
+  std::string code(CODE_LENGTH, '0');
+  for (int i = CODE_LENGTH - 1; i >= 0; --i)
+  {
+    code[static_cast<size_t>(i)] = CODE_ALPHABET[bits & 31];
+    bits >>= 5;
+  }
+  return code.substr(0, 4) + "-" + code.substr(4, 4) + "-" + code.substr(8);
+}
 
-struct PortOpener::Shared
+std::optional<uint64_t>
+decode_room_code(const std::string& text)
+{
+  uint64_t bits = 0;
+  int count = 0;
+  for (const char raw : text)
+  {
+    if (raw == '-' || raw == ' ' || raw == '\t' || raw == '\r' || raw == '\n')
+      continue;
+    char c = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
+    if (c == 'O')
+      c = '0';
+    else if (c == 'I' || c == 'L')
+      c = '1';
+    const size_t value = CODE_ALPHABET.find(c);
+    if (value == std::string::npos || ++count > CODE_LENGTH)
+      return std::nullopt;
+    bits = (bits << 5) | value;
+  }
+  if (count != CODE_LENGTH || (bits & 127) != check_bits(bits >> 7))
+    return std::nullopt;
+  return bits >> 7;
+}
+
+// ------------------------------------------------------------- Encryption
+
+Digest
+sha256(const std::vector<uint8_t>& data)
+{
+  // FIPS 180-4.
+  static const std::array<uint32_t, 64> K = { {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 } };
+  std::array<uint32_t, 8> state = { {
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 } };
+
+  Bytes padded = data;
+  padded.push_back(0x80);
+  while (padded.size() % 64 != 56)
+    padded.push_back(0);
+  put(padded, static_cast<uint64_t>(data.size()) * 8, 8);
+
+  const auto rotate = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
+  for (size_t block = 0; block < padded.size(); block += 64)
+  {
+    std::array<uint32_t, 64> w{};
+    for (size_t i = 0; i < 16; ++i)
+      w[i] = static_cast<uint32_t>(get(padded.data() + block + i * 4, 4));
+    for (size_t i = 16; i < 64; ++i)
+    {
+      const uint32_t s0 = rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    std::array<uint32_t, 8> v = state;
+    for (size_t i = 0; i < 64; ++i)
+    {
+      const uint32_t s1 = rotate(v[4], 6) ^ rotate(v[4], 11) ^ rotate(v[4], 25);
+      const uint32_t choice = (v[4] & v[5]) ^ (~v[4] & v[6]);
+      const uint32_t t1 = v[7] + s1 + choice + K[i] + w[i];
+      const uint32_t s0 = rotate(v[0], 2) ^ rotate(v[0], 13) ^ rotate(v[0], 22);
+      const uint32_t majority = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+      v = { { t1 + s0 + majority, v[0], v[1], v[2], v[3] + t1, v[4], v[5], v[6] } };
+    }
+    for (size_t i = 0; i < 8; ++i)
+      state[i] += v[i];
+  }
+
+  Digest out{};
+  for (size_t i = 0; i < 32; ++i)
+    out[i] = static_cast<uint8_t>(state[i / 4] >> (24 - 8 * (i % 4)));
+  return out;
+}
+
+Digest
+hmac_sha256(const std::vector<uint8_t>& key, const std::vector<uint8_t>& data)
+{
+  Bytes block = key.size() > 64 ? to_bytes(sha256(key)) : key;
+  block.resize(64, 0);
+  Bytes inner;
+  Bytes outer;
+  for (const uint8_t b : block)
+  {
+    inner.push_back(static_cast<uint8_t>(b ^ 0x36));
+    outer.push_back(static_cast<uint8_t>(b ^ 0x5c));
+  }
+  inner.insert(inner.end(), data.begin(), data.end());
+  const Digest digest = sha256(inner);
+  outer.insert(outer.end(), digest.begin(), digest.end());
+  return sha256(outer);
+}
+
+namespace {
+
+constexpr size_t NONCE_SIZE = 16;
+constexpr size_t SIGNATURE_SIZE = 16;
+
+/** Encrypts, or decrypts: adds a stream of bytes made from key and nonce. */
+void
+apply_stream(const Digest& key, const Bytes& nonce, Bytes& data)
+{
+  const Bytes stream_key = to_bytes(hmac_sha256(to_bytes(key), to_bytes(std::string("encrypt"))));
+  for (size_t at = 0; at < data.size(); at += 32)
+  {
+    Bytes counter = nonce;
+    put(counter, at / 32, 4);
+    const Digest stream = hmac_sha256(stream_key, counter);
+    for (size_t i = 0; i < 32 && at + i < data.size(); ++i)
+      data[at + i] = static_cast<uint8_t>(data[at + i] ^ stream[i]);
+  }
+}
+
+Digest
+sign(const Digest& key, const Bytes& data)
+{
+  return hmac_sha256(to_bytes(hmac_sha256(to_bytes(key), to_bytes(std::string("sign")))), data);
+}
+
+} // namespace
+
+std::string
+seal_message(const Digest& key, const std::vector<uint8_t>& plain)
+{
+  Bytes nonce;
+  put(nonce, random_bits(), 8);
+  put(nonce, random_bits(), 8);
+  Bytes secret = plain;
+  apply_stream(key, nonce, secret);
+
+  Bytes out = nonce;
+  out.insert(out.end(), secret.begin(), secret.end());
+  const Digest signature = sign(key, out);
+  out.insert(out.end(), signature.begin(), signature.begin() + SIGNATURE_SIZE);
+  return to_hex(out.data(), out.size());
+}
+
+std::optional<std::vector<uint8_t>>
+open_message(const Digest& key, const std::string& sealed)
+{
+  const auto all = from_hex(sealed);
+  if (!all || all->size() < NONCE_SIZE + SIGNATURE_SIZE)
+    return std::nullopt;
+
+  const auto signature_at = all->end() - static_cast<std::ptrdiff_t>(SIGNATURE_SIZE);
+  const Digest expected = sign(key, Bytes(all->begin(), signature_at));
+  uint8_t difference = 0;
+  for (size_t i = 0; i < SIGNATURE_SIZE; ++i)
+    difference = static_cast<uint8_t>(difference | (expected[i] ^ signature_at[static_cast<std::ptrdiff_t>(i)]));
+  if (difference != 0)
+    return std::nullopt;
+
+  const auto secret_at = all->begin() + static_cast<std::ptrdiff_t>(NONCE_SIZE);
+  Bytes plain(secret_at, signature_at);
+  apply_stream(key, Bytes(all->begin(), secret_at), plain);
+  return plain;
+}
+
+// ---------------------------------------------------------- AddressFinder
+
+namespace {
+
+constexpr uint32_t STUN_COOKIE = 0x2112A442;
+constexpr size_t STUN_HEADER = 20;
+/** Routers forget a quiet UDP port after 30 seconds or more. */
+constexpr auto STUN_REFRESH = seconds(15);
+constexpr int STUN_QUICK_TRIES = 8;
+
+} // namespace
+
+AddressFinder::AddressFinder() :
+  m_started(false),
+  m_started_at(),
+  m_servers()
+{
+}
+
+void
+AddressFinder::start(const std::vector<RawAddress>& servers, RawClock::time_point now)
+{
+  m_started = true;
+  m_started_at = now;
+  m_servers.clear();
+  for (const auto& address : servers)
+  {
+    Server server;
+    server.address = address;
+    server.ask_at = now;
+    Bytes question;
+    put(question, random_bits(), 8);
+    put(question, random_bits(), 4);
+    std::copy(question.begin(), question.end(), server.question.begin());
+    m_servers.push_back(server);
+  }
+}
+
+void
+AddressFinder::update(RawClock::time_point now, const RawSend& send)
+{
+  for (auto& server : m_servers)
+  {
+    if (now < server.ask_at)
+      continue;
+    Bytes packet;
+    put(packet, 0x0001, 2); // Binding request
+    put(packet, 0, 2);      // without attributes
+    put(packet, STUN_COOKIE, 4);
+    packet.insert(packet.end(), server.question.begin(), server.question.end());
+    send(server.address, packet);
+    const bool hurry = !server.seen && ++server.unanswered < STUN_QUICK_TRIES;
+    server.ask_at = now + (hurry ? RawClock::duration(milliseconds(500)) : RawClock::duration(STUN_REFRESH));
+  }
+}
+
+bool
+AddressFinder::receive(const RawAddress& from, const uint8_t* data, size_t size)
+{
+  if (size < STUN_HEADER || get(data, 2) != 0x0101 || get(data + 4, 4) != STUN_COOKIE)
+    return false;
+  const auto server = std::find_if(m_servers.begin(), m_servers.end(), [&](const Server& s) {
+    return s.address == from && std::equal(s.question.begin(), s.question.end(), data + 8);
+  });
+  if (server == m_servers.end())
+    return true; // A late answer, or not for us.
+
+  size_t at = STUN_HEADER;
+  while (at + 4 <= size)
+  {
+    const uint64_t type = get(data + at, 2);
+    const size_t length = static_cast<size_t>(get(data + at + 2, 2));
+    const uint8_t* value = data + at + 4;
+    if (at + 4 + length > size)
+      break;
+    const bool hidden = type == 0x0020; // XOR-MAPPED-ADDRESS; 1 is MAPPED-ADDRESS
+    if ((hidden || type == 0x0001) && length >= 8 && value[1] == 1)
+    {
+      RawAddress seen;
+      seen.port = static_cast<uint16_t>(get(value + 2, 2) ^ (hidden ? STUN_COOKIE >> 16 : 0));
+      seen.ip = static_cast<uint32_t>(get(value + 4, 4) ^ (hidden ? STUN_COOKIE : 0));
+      server->seen = seen;
+      server->ask_at = RawClock::now() + STUN_REFRESH;
+      if (hidden)
+        break;
+    }
+    at += 4 + (length + 3) / 4 * 4;
+  }
+  return true;
+}
+
+bool
+AddressFinder::is_done(RawClock::time_point now) const
+{
+  if (!m_started)
+    return false;
+  const auto answers = std::count_if(m_servers.begin(), m_servers.end(),
+                                     [](const Server& s) { return s.seen.has_value(); });
+  return answers == static_cast<std::ptrdiff_t>(m_servers.size()) ||
+         now - m_started_at > (answers > 0 ? milliseconds(1500) : milliseconds(5000));
+}
+
+std::vector<RawAddress>
+AddressFinder::get_addresses() const
+{
+  std::vector<RawAddress> out;
+  for (const auto& server : m_servers)
+    if (server.seen && std::find(out.begin(), out.end(), *server.seen) == out.end())
+      out.push_back(*server.seen);
+  return out;
+}
+
+// ------------------------------------------------------------ HolePuncher
+
+namespace {
+
+const std::string PUNCH_MAGIC = "STXPUNCH";
+constexpr uint8_t PUNCH_HELLO = 1;
+constexpr uint8_t PUNCH_REPLY = 2;
+constexpr auto PUNCH_INTERVAL = milliseconds(150);
+constexpr auto PUNCH_DURATION = seconds(15);
+constexpr size_t MAX_TARGETS = 12;
+constexpr size_t MAX_ATTEMPTS = 8;
+
+Bytes
+make_punch(uint8_t kind, const HolePuncher::Token& token)
+{
+  Bytes out = to_bytes(PUNCH_MAGIC);
+  out.push_back(kind);
+  out.insert(out.end(), token.begin(), token.end());
+  return out;
+}
+
+} // namespace
+
+HolePuncher::HolePuncher() :
+  m_attempts()
+{
+}
+
+void
+HolePuncher::start(const Token& token, const std::vector<RawAddress>& targets, RawClock::time_point now)
+{
+  auto attempt = std::find_if(m_attempts.begin(), m_attempts.end(),
+                              [&](const Attempt& a) { return a.token == token; });
+  if (attempt == m_attempts.end())
+  {
+    if (m_attempts.size() >= MAX_ATTEMPTS)
+      m_attempts.erase(m_attempts.begin());
+    m_attempts.emplace_back();
+    attempt = m_attempts.end() - 1;
+    attempt->token = token;
+  }
+  attempt->next_send = now;
+  attempt->ends = now + PUNCH_DURATION;
+  for (const auto& target : targets)
+    if (attempt->targets.size() < MAX_TARGETS &&
+        std::find(attempt->targets.begin(), attempt->targets.end(), target) == attempt->targets.end())
+      attempt->targets.push_back(target);
+}
+
+void
+HolePuncher::update(RawClock::time_point now, const RawSend& send)
+{
+  m_attempts.erase(std::remove_if(m_attempts.begin(), m_attempts.end(),
+                                  [now](const Attempt& a) { return now > a.ends; }), m_attempts.end());
+  for (auto& attempt : m_attempts)
+  {
+    if (now < attempt.next_send)
+      continue;
+    attempt.next_send = now + PUNCH_INTERVAL;
+    const Bytes packet = make_punch(PUNCH_HELLO, attempt.token);
+    for (const auto& target : attempt.targets)
+      send(target, packet);
+  }
+}
+
+bool
+HolePuncher::receive(const RawAddress& from, const uint8_t* data, size_t size, const RawSend& send)
+{
+  if (size < PUNCH_MAGIC.size() || !std::equal(PUNCH_MAGIC.begin(), PUNCH_MAGIC.end(), data))
+    return false;
+  if (size != PUNCH_MAGIC.size() + 1 + std::tuple_size<Token>::value)
+    return true;
+
+  const uint8_t kind = data[PUNCH_MAGIC.size()];
+  for (auto& attempt : m_attempts)
+  {
+    if (!std::equal(attempt.token.begin(), attempt.token.end(), data + PUNCH_MAGIC.size() + 1))
+      continue;
+    if (kind == PUNCH_HELLO)
+    {
+      // Maybe from an address we did not know: their router chose another
+      // port for us. Use that one too.
+      if (attempt.targets.size() < MAX_TARGETS &&
+          std::find(attempt.targets.begin(), attempt.targets.end(), from) == attempt.targets.end())
+        attempt.targets.push_back(from);
+      send(from, make_punch(PUNCH_REPLY, attempt.token));
+    }
+    else if (kind == PUNCH_REPLY && !attempt.way)
+    {
+      // Ours got there and theirs got here: it works both ways.
+      attempt.way = from;
+    }
+    break;
+  }
+  return true;
+}
+
+std::optional<RawAddress>
+HolePuncher::get_way(const Token& token) const
+{
+  for (const auto& attempt : m_attempts)
+    if (attempt.token == token)
+      return attempt.way;
+  return std::nullopt;
+}
+
+// ----------------------------------------------------------- MeetingPoint
+
+struct MeetingPoint::Shared
 {
   mutable std::mutex mutex;
-  std::condition_variable wake;
   bool stopping = false;
-  State state = State::OFF;
-  std::string text;
-  std::string code;
+  bool connected = false;
+  std::string topic;
+  std::vector<std::string> to_send;
+  std::vector<std::string> received;
+  std::optional<std::vector<RawAddress>> stun_servers;
 
-  void set(State new_state, const std::string& new_text, const std::string& new_code = "")
-  {
-    const std::lock_guard<std::mutex> lock(mutex);
-    state = new_state;
-    text = new_text;
-    code = new_code;
-  }
   bool is_stopping() const
   {
     const std::lock_guard<std::mutex> lock(mutex);
     return stopping;
   }
+  void set_connected(bool value)
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    connected = value;
+  }
 };
 
-#ifdef NETPLAY_HAVE_UPNP
+#ifdef NETPLAY_HAVE_INTERNET
 
 namespace {
 
-constexpr int LEASE_SECONDS = 2 * 60 * 60;
-constexpr size_t MAX_ANSWER = 256 * 1024;
-/** Other external ports to try when the router already uses ours. */
-constexpr int EXTRA_PORTS = 8;
-
-/** The router's service that manages forwarded ports. */
-struct Router
-{
-  std::string control_url;
-  std::string service;  ///< Its UPnP type, e.g. "urn:...:WANIPConnection:1"
-  std::string local_ip; ///< Our address on the router's network
-};
+/** A public, free "send a line to everyone listening" service (ntfy). It can
+    also be self-hosted: SUPERTUX_NETPLAY_MEETING replaces the address. */
+const std::string MEETING_URL = "https://ntfy.sh";
+/** SUPERTUX_NETPLAY_STUN replaces these. */
+const std::string STUN_SERVERS = "stun.l.google.com:19302,stun.cloudflare.com:3478,stun.nextcloud.com:3478";
+constexpr size_t MAX_LINE = 16 * 1024;
+constexpr size_t MAX_WAITING_MESSAGES = 32;
 
 std::string
-to_lower(std::string text)
+setting(const char* name, const std::string& normal)
 {
-  std::transform(text.begin(), text.end(), text.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return text;
+  const char* value = std::getenv(name);
+  return value && *value ? value : normal;
 }
 
-std::string
-trim(const std::string& text)
+std::vector<RawAddress>
+look_up_stun_servers()
 {
-  const size_t first = text.find_first_not_of(" \t\r\n");
-  if (first == std::string::npos)
-    return "";
-  return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
-}
-
-/** The text between <TAG> and </TAG>, from POS on. Enough for UPnP answers. */
-std::string
-xml_value(const std::string& xml, const std::string& tag, size_t pos = 0)
-{
-  const std::string open = "<" + tag + ">";
-  const size_t start = xml.find(open, pos);
-  if (start == std::string::npos)
-    return "";
-  const size_t end = xml.find("</" + tag + ">", start);
-  if (end == std::string::npos)
-    return "";
-  return trim(xml.substr(start + open.size(), end - start - open.size()));
-}
-
-/** "http://1.2.3.4:80" out of "http://1.2.3.4:80/some/path"; empty if not http. */
-std::string
-url_origin(const std::string& url)
-{
-  if (to_lower(url.substr(0, 7)) != "http://")
-    return "";
-  return url.substr(0, url.find('/', 7));
-}
-
-std::string
-url_host(const std::string& url)
-{
-  const std::string origin = url_origin(url);
-  if (origin.empty())
-    return "";
-  return origin.substr(7, origin.find(':', 7) == std::string::npos ? std::string::npos : origin.find(':', 7) - 7);
-}
-
-size_t
-collect_answer(void* data, size_t size, size_t count, void* out)
-{
-  auto& answer = *static_cast<std::string*>(out);
-  if (answer.size() + size * count > MAX_ANSWER)
-    return 0; // Makes curl give up.
-  answer.append(static_cast<char*>(data), size * count);
-  return size * count;
-}
-
-/** GET, or POST when a SOAP body is given. Returns the HTTP status, 0 on error. */
-long
-http(const std::string& url, const std::string& soap_action, const std::string& body, std::string& answer)
-{
-  answer.clear();
-  CURL* curl = curl_easy_init();
-  if (!curl)
-    return 0;
-
-  curl_slist* headers = nullptr;
-  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_answer);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &answer);
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 6L);
-  curl_easy_setopt(curl, CURLOPT_PROXY, "");
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-  if (!soap_action.empty())
+  std::vector<RawAddress> out;
+  std::string list = setting("SUPERTUX_NETPLAY_STUN", STUN_SERVERS) + ",";
+  for (size_t comma = list.find(','); comma != std::string::npos; comma = list.find(','))
   {
-    headers = curl_slist_append(headers, "Content-Type: text/xml; charset=\"utf-8\"");
-    headers = curl_slist_append(headers, ("SOAPAction: \"" + soap_action + "\"").c_str());
-    headers = curl_slist_append(headers, "Expect:");
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+    const HostAddress server = parse_host_address(list.substr(0, comma), 3478);
+    list.erase(0, comma + 1);
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    addrinfo* found = nullptr;
+    if (server.host.empty() || getaddrinfo(server.host.c_str(), nullptr, &hints, &found) != 0)
+      continue;
+    if (found)
+      out.push_back({ ntohl(reinterpret_cast<const sockaddr_in*>(found->ai_addr)->sin_addr.s_addr), server.port });
+    freeaddrinfo(found);
   }
-
-  long status = 0;
-  if (curl_easy_perform(curl) == CURLE_OK)
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-  curl_slist_free_all(headers);
-  curl_easy_cleanup(curl);
-  return status;
+  return out;
 }
 
-/** Calls an action of the router. Returns 0 if it worked, the router's UPnP
-    error code if it refused, or -1 if it did not answer properly. */
-int
-soap(const Router& router, const std::string& action, const std::string& arguments, std::string& answer)
-{
-  const std::string body =
-    "<?xml version=\"1.0\"?>\r\n"
-    "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
-    "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>"
-    "<u:" + action + " xmlns:u=\"" + router.service + "\">" + arguments + "</u:" + action + ">"
-    "</s:Body></s:Envelope>\r\n";
-  const long status = http(router.control_url, router.service + "#" + action, body, answer);
-  if (status == 200)
-    return 0;
-  const std::string code = xml_value(answer, "errorCode");
-  return code.empty() ? -1 : std::atoi(code.c_str());
-}
-
-/** This computer's IPv4 addresses. It can have several (Wi-Fi, cable, VPN). */
-std::vector<in_addr>
+/** This computer's own addresses, for friends on the same network. */
+std::vector<uint32_t>
 local_addresses()
 {
-  std::vector<in_addr> out;
+  std::vector<uint32_t> out;
+  const auto add = [&out](const sockaddr* address) {
+    const uint32_t ip = ntohl(reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr);
+    if ((ip >> 24) != 127 && (ip >> 16) != 0xA9FE)
+      out.push_back(ip);
+  };
 #ifdef _WIN32
   char name[256] = {};
   addrinfo hints{};
@@ -362,7 +655,7 @@ local_addresses()
   if (gethostname(name, sizeof(name) - 1) == 0 && getaddrinfo(name, nullptr, &hints, &found) == 0)
   {
     for (const addrinfo* a = found; a; a = a->ai_next)
-      out.push_back(reinterpret_cast<const sockaddr_in*>(a->ai_addr)->sin_addr);
+      add(a->ai_addr);
     freeaddrinfo(found);
   }
 #else
@@ -371,308 +664,243 @@ local_addresses()
   {
     for (const ifaddrs* a = found; a; a = a->ifa_next)
       if (a->ifa_addr && a->ifa_addr->sa_family == AF_INET)
-        out.push_back(reinterpret_cast<const sockaddr_in*>(a->ifa_addr)->sin_addr);
+        add(a->ifa_addr);
     freeifaddrs(found);
   }
 #endif
   return out;
 }
 
-std::string
-to_text(uint32_t network_order_address)
+struct Listener
 {
-  ENetAddress address;
-  address.host = network_order_address;
-  address.port = 0;
-  char text[64] = {};
-  if (enet_address_get_host_ip(&address, text, sizeof(text) - 1) != 0)
-    return "";
-  return text;
+  MeetingPoint::Shared& shared;
+  std::string buffer;
+};
+
+/** One JSON object per line; ours only ever contain hexadecimal digits. */
+void
+handle_line(MeetingPoint::Shared& shared, const std::string& line)
+{
+  if (line.find("\"event\":\"open\"") != std::string::npos)
+  {
+    shared.set_connected(true);
+    return;
+  }
+  const std::string key = "\"message\":\"";
+  const size_t at = line.find(key);
+  if (line.find("\"event\":\"message\"") == std::string::npos || at == std::string::npos)
+    return;
+  const size_t start = at + key.size();
+  const std::string text = line.substr(start, line.find('"', start) - start);
+  const std::lock_guard<std::mutex> lock(shared.mutex);
+  if (shared.received.size() < MAX_WAITING_MESSAGES)
+    shared.received.push_back(text);
 }
 
-/** Reads a router's description and finds its port forwarding service. */
-std::optional<Router>
-read_description(const std::string& location, const std::string& local_ip)
+size_t
+on_listen_data(char* data, size_t size, size_t count, void* user)
 {
-  std::string xml;
-  if (http(location, "", "", xml) != 200)
-    return std::nullopt;
-
-  for (const char* type : { "urn:schemas-upnp-org:service:WANIPConnection:",
-                            "urn:schemas-upnp-org:service:WANPPPConnection:" })
+  auto& listener = *static_cast<Listener*>(user);
+  listener.buffer.append(data, size * count);
+  size_t end;
+  while ((end = listener.buffer.find('\n')) != std::string::npos)
   {
-    const size_t at = xml.find(type);
-    if (at == std::string::npos)
-      continue;
-    const size_t start = xml.rfind("<service>", at);
-    const size_t end = xml.find("</service>", at);
-    if (start == std::string::npos || end == std::string::npos)
-      continue;
-    const std::string service = xml.substr(start, end - start);
+    handle_line(listener.shared, listener.buffer.substr(0, end));
+    listener.buffer.erase(0, end + 1);
+  }
+  return listener.buffer.size() > MAX_LINE ? 0 : size * count;
+}
 
-    Router router;
-    router.local_ip = local_ip;
-    router.service = xml_value(service, "serviceType");
-    const std::string control = xml_value(service, "controlURL");
-    if (router.service.find_first_of("<>&\"") != std::string::npos || control.empty())
-      continue;
+size_t
+ignore_data(char*, size_t size, size_t count, void*)
+{
+  return size * count;
+}
 
-    if (control.find("://") != std::string::npos)
+CURL*
+make_request(const std::string& url)
+{
+  CURL* curl = curl_easy_init();
+  if (!curl)
+    return nullptr;
+  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "SuperTux");
+  return curl;
+}
+
+void
+run_meeting(MeetingPoint::Shared& shared)
+{
+  {
+    const auto servers = look_up_stun_servers();
+    const std::lock_guard<std::mutex> lock(shared.mutex);
+    shared.stun_servers = servers;
+  }
+
+  CURLM* multi = curl_multi_init();
+  if (!multi)
+    return;
+  const std::string url = setting("SUPERTUX_NETPLAY_MEETING", MEETING_URL) + "/" + shared.topic;
+  // "Cache: no": never stored there. "Firebase: no": not handed to others.
+  curl_slist* headers = nullptr;
+  for (const char* header : { "Cache: no", "Firebase: no", "Content-Type: text/plain", "Expect:" })
+    headers = curl_slist_append(headers, header);
+
+  Listener listener{ shared, "" };
+  CURL* listening = nullptr;
+  std::vector<CURL*> sending;
+  auto listen_at = RawClock::now();
+  auto retry_wait = seconds(1);
+
+  while (!shared.is_stopping())
+  {
+    if (!listening && RawClock::now() >= listen_at)
     {
-      // Only ever talk to the router itself.
-      if (url_host(control) != url_host(location))
+      listening = make_request(url + "/json");
+      if (!listening)
+        break;
+      listener.buffer.clear();
+      curl_easy_setopt(listening, CURLOPT_WRITEFUNCTION, on_listen_data);
+      curl_easy_setopt(listening, CURLOPT_WRITEDATA, &listener);
+      // The service says something every minute or so; silence means it is gone.
+      curl_easy_setopt(listening, CURLOPT_LOW_SPEED_LIMIT, 1L);
+      curl_easy_setopt(listening, CURLOPT_LOW_SPEED_TIME, 150L);
+      curl_multi_add_handle(multi, listening);
+    }
+
+    std::vector<std::string> messages;
+    {
+      const std::lock_guard<std::mutex> lock(shared.mutex);
+      messages.swap(shared.to_send);
+    }
+    for (const auto& message : messages)
+    {
+      CURL* request = make_request(url);
+      if (!request)
         continue;
-      router.control_url = control;
+      curl_easy_setopt(request, CURLOPT_HTTPHEADER, headers);
+      curl_easy_setopt(request, CURLOPT_COPYPOSTFIELDS, message.c_str());
+      curl_easy_setopt(request, CURLOPT_WRITEFUNCTION, ignore_data);
+      curl_easy_setopt(request, CURLOPT_TIMEOUT, 10L);
+      curl_multi_add_handle(multi, request);
+      sending.push_back(request);
     }
-    else
+
+    int running = 0;
+    curl_multi_perform(multi, &running);
+    int left = 0;
+    while (const CURLMsg* done = curl_multi_info_read(multi, &left))
     {
-      router.control_url = url_origin(location) + (control[0] == '/' ? "" : "/") + control;
-    }
-    return router;
-  }
-  return std::nullopt;
-}
-
-/** Asks "is there a router here?" (SSDP) on every network we are on. */
-std::optional<Router>
-find_router(const PortOpener::Shared& shared)
-{
-  // Test aid: the address of a pretend router's description.
-  if (const char* url = std::getenv("SUPERTUX_NETPLAY_ROUTER"))
-    return read_description(url, "127.0.0.1");
-
-  struct Asker { ENetSocket socket; std::string ip; };
-  std::vector<Asker> askers;
-  for (const in_addr& local : local_addresses())
-  {
-    const std::string ip = to_text(local.s_addr);
-    if (ip.empty() || ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0)
-      continue;
-    const ENetSocket s = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
-    if (s == ENET_SOCKET_NULL)
-      continue;
-    ENetAddress any;
-    any.host = local.s_addr;
-    any.port = 0;
-    enet_socket_set_option(s, ENET_SOCKOPT_NONBLOCK, 1);
-    setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&local), sizeof(local));
-    if (enet_socket_bind(s, &any) != 0)
-    {
-      enet_socket_destroy(s);
-      continue;
-    }
-    askers.push_back({ s, ip });
-  }
-
-  ENetAddress everyone;
-  enet_address_set_host_ip(&everyone, "239.255.255.250");
-  everyone.port = 1900;
-
-  std::optional<Router> router;
-  std::vector<std::string> tried;
-  const auto start = std::chrono::steady_clock::now();
-  int asked = 0;
-  while (!router && !shared.is_stopping() && std::chrono::steady_clock::now() - start < std::chrono::seconds(4))
-  {
-    // Ask three times: these questions can get lost.
-    if (asked < 3 && std::chrono::steady_clock::now() - start >= std::chrono::seconds(asked))
-    {
-      ++asked;
-      for (const char* target : { "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
-                                  "urn:schemas-upnp-org:device:InternetGatewayDevice:2" })
+      if (done->msg != CURLMSG_DONE)
+        continue;
+      CURL* handle = done->easy_handle;
+      const CURLcode result = done->data.result;
+      if (handle == listening)
       {
-        std::string question = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
-                               "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: " + std::string(target) + "\r\n\r\n";
-        for (const auto& asker : askers)
+        bool was_connected;
         {
-          ENetBuffer buffer;
-          buffer.data = question.data();
-          buffer.dataLength = question.size();
-          enet_socket_send(asker.socket, &everyone, &buffer, 1);
+          const std::lock_guard<std::mutex> lock(shared.mutex);
+          was_connected = shared.connected;
+          shared.connected = false;
         }
+        retry_wait = was_connected ? seconds(1) : std::min(retry_wait * 2, seconds(30));
+        listen_at = RawClock::now() + retry_wait;
+        listening = nullptr;
+        log_warning << "Netplay: the meeting point hung up (" << curl_easy_strerror(result) << "), trying again" << std::endl;
       }
+      else
+      {
+        sending.erase(std::remove(sending.begin(), sending.end(), handle), sending.end());
+        if (result != CURLE_OK)
+          log_warning << "Netplay: a message to the meeting point was lost (" << curl_easy_strerror(result) << ")" << std::endl;
+      }
+      curl_multi_remove_handle(multi, handle);
+      curl_easy_cleanup(handle);
     }
-
-    for (const auto& asker : askers)
-    {
-      char data[2048];
-      ENetBuffer buffer;
-      buffer.data = data;
-      buffer.dataLength = sizeof(data);
-      ENetAddress from;
-      const int size = enet_socket_receive(asker.socket, &from, &buffer, 1);
-      if (size <= 0 || router)
-        continue;
-
-      const std::string answer(data, static_cast<size_t>(size));
-      const size_t at = to_lower(answer).find("\r\nlocation:");
-      if (at == std::string::npos)
-        continue;
-      const size_t begin = at + 11;
-      const std::string location = trim(answer.substr(begin, answer.find("\r\n", begin) - begin));
-      // Anyone on the network can answer: only accept a description that is
-      // on the device that answered.
-      if (url_host(location) != to_text(from.host) ||
-          std::find(tried.begin(), tried.end(), location) != tried.end())
-        continue;
-      tried.push_back(location);
-      router = read_description(location, asker.ip);
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    curl_multi_poll(multi, nullptr, 0, 100, nullptr);
   }
 
-  for (const auto& asker : askers)
-    enet_socket_destroy(asker.socket);
-  return router;
-}
-
-int
-add_mapping(const Router& router, int external_port, int port, int lease)
-{
-  std::string answer;
-  return soap(router, "AddPortMapping",
-              "<NewRemoteHost></NewRemoteHost>"
-              "<NewExternalPort>" + std::to_string(external_port) + "</NewExternalPort>"
-              "<NewProtocol>UDP</NewProtocol>"
-              "<NewInternalPort>" + std::to_string(port) + "</NewInternalPort>"
-              "<NewInternalClient>" + router.local_ip + "</NewInternalClient>"
-              "<NewEnabled>1</NewEnabled>"
-              "<NewPortMappingDescription>SuperTux multiplayer</NewPortMappingDescription>"
-              "<NewLeaseDuration>" + std::to_string(lease) + "</NewLeaseDuration>", answer);
-}
-
-void
-remove_mapping(const Router& router, int external_port)
-{
-  std::string answer;
-  soap(router, "DeletePortMapping",
-       "<NewRemoteHost></NewRemoteHost>"
-       "<NewExternalPort>" + std::to_string(external_port) + "</NewExternalPort>"
-       "<NewProtocol>UDP</NewProtocol>", answer);
-}
-
-void
-open_port(PortOpener::Shared& shared, uint16_t port)
-{
-  using State = PortOpener::State;
-  const std::string by_hand = " Forward UDP port " + std::to_string(port) + " to this computer in its settings instead.";
-
-  const auto router = find_router(shared);
-  if (shared.is_stopping())
-    return;
-  if (!router)
+  if (listening)
+    sending.push_back(listening);
+  for (CURL* handle : sending)
   {
-    shared.set(State::FAILED, "No router with UPnP found." + by_hand);
-    return;
+    curl_multi_remove_handle(multi, handle);
+    curl_easy_cleanup(handle);
   }
-
-  // The answer tells whether opening a port can help at all.
-  std::string answer;
-  soap(*router, "GetExternalIPAddress", "", answer);
-  const std::string public_ip = xml_value(answer, "NewExternalIPAddress");
-  if (!public_ip.empty() && !is_public_address(public_ip))
-  {
-    shared.set(State::FAILED, "Your router has no public address: there is another router before it, or your provider "
-                              "shares one between customers. Friends can't reach you, so let one of them host.");
-    return;
-  }
-
-  constexpr int CONFLICT = 718;
-  constexpr int ONLY_PERMANENT = 725;
-  int lease = LEASE_SECONDS;
-  int external_port = port;
-  int error = add_mapping(*router, external_port, port, lease);
-  for (int i = 0; i < EXTRA_PORTS && error == CONFLICT && external_port < 65535; ++i)
-    error = add_mapping(*router, ++external_port, port, lease);
-  if (error == ONLY_PERMANENT)
-  {
-    lease = 0;
-    error = add_mapping(*router, external_port, port, lease);
-  }
-  if (error != 0)
-  {
-    log_warning << "Netplay: the router refused to open the port (error " << error << ")" << std::endl;
-    shared.set(State::FAILED, "The router refused to open a port." + by_hand);
-    return;
-  }
-
-  const std::string code = encode_join_code(public_ip, static_cast<uint16_t>(external_port));
-  if (code.empty())
-    shared.set(State::OPEN, "Port " + std::to_string(external_port) + " is open, but the router did not say your public address.");
-  else
-    shared.set(State::OPEN, "Friends can join with the code " + code, code);
-  log_warning << "Netplay: the router opened UDP port " << external_port << std::endl;
-
-  // Renew it until we are told to stop.
-  std::unique_lock<std::mutex> lock(shared.mutex);
-  while (!shared.wake.wait_for(lock, std::chrono::seconds(LEASE_SECONDS / 2), [&shared] { return shared.stopping; }))
-  {
-    lock.unlock();
-    if (lease > 0)
-      add_mapping(*router, external_port, port, lease);
-    lock.lock();
-  }
-  lock.unlock();
-
-  remove_mapping(*router, external_port);
-  log_warning << "Netplay: the router closed UDP port " << external_port << std::endl;
+  curl_slist_free_all(headers);
+  curl_multi_cleanup(multi);
 }
 
 } // namespace
 
-#endif // NETPLAY_HAVE_UPNP
+#else
 
-PortOpener::PortOpener() :
+namespace {
+std::vector<uint32_t> local_addresses() { return {}; }
+} // namespace
+
+#endif // NETPLAY_HAVE_INTERNET
+
+MeetingPoint::MeetingPoint() :
   m_shared(),
-  m_thread()
+  m_thread(),
+  m_key()
 {
 }
 
-PortOpener::~PortOpener()
+MeetingPoint::~MeetingPoint()
 {
   shutdown();
 }
 
 void
-PortOpener::start(uint16_t port)
+MeetingPoint::start(uint64_t room)
 {
   shutdown(); // Wait for an earlier stop() to finish.
-  m_shared = std::make_shared<Shared>();
-#ifdef NETPLAY_HAVE_UPNP
+#ifdef NETPLAY_HAVE_INTERNET
   if (!enet_acquire())
-  {
-    m_shared->set(State::FAILED, "The network is not available.");
     return;
-  }
+
+  // The service sees the topic. Many rounds, so that trying all codes until
+  // one gives this topic is hopeless.
+  Bytes seed = to_bytes(std::string("SuperTux room "));
+  put(seed, room, 8);
+  Digest base = sha256(seed);
+  for (int i = 0; i < 65536; ++i)
+    base = sha256(to_bytes(base));
+  const Digest topic = hmac_sha256(to_bytes(base), to_bytes(std::string("topic")));
+  m_key = hmac_sha256(to_bytes(base), to_bytes(std::string("messages")));
+
+  m_shared = std::make_shared<Shared>();
+  m_shared->topic = "stux-" + to_hex(topic.data(), 16);
   curl_global_init(CURL_GLOBAL_ALL); // Counted: must happen on this thread.
-  m_shared->set(State::WORKING, "Asking the router to let friends in...");
-  m_thread = std::thread([shared = m_shared, port] { open_port(*shared, port); });
+  m_thread = std::thread([shared = m_shared] { run_meeting(*shared); });
 #else
-  (void)port;
-  m_shared->set(State::FAILED, "This build can't open router ports. Forward the port by hand.");
+  (void)room;
 #endif
 }
 
 void
-PortOpener::stop()
+MeetingPoint::stop()
 {
   if (!m_shared)
     return;
-  {
-    const std::lock_guard<std::mutex> lock(m_shared->mutex);
-    m_shared->stopping = true;
-  }
-  m_shared->wake.notify_all();
+  const std::lock_guard<std::mutex> lock(m_shared->mutex);
+  m_shared->stopping = true;
 }
 
 void
-PortOpener::shutdown()
+MeetingPoint::shutdown()
 {
   stop();
   if (m_thread.joinable())
   {
     m_thread.join();
-#ifdef NETPLAY_HAVE_UPNP
+#ifdef NETPLAY_HAVE_INTERNET
     curl_global_cleanup();
     enet_release();
 #endif
@@ -680,31 +908,333 @@ PortOpener::shutdown()
   m_shared.reset();
 }
 
-PortOpener::State
-PortOpener::get_state() const
+bool
+MeetingPoint::is_running() const
+{
+  return m_shared && !m_shared->is_stopping();
+}
+
+bool
+MeetingPoint::is_connected() const
 {
   if (!m_shared)
-    return State::OFF;
+    return false;
   const std::lock_guard<std::mutex> lock(m_shared->mutex);
-  return m_shared->stopping ? State::OFF : m_shared->state;
+  return m_shared->connected && !m_shared->stopping;
+}
+
+void
+MeetingPoint::send(const std::vector<uint8_t>& message)
+{
+  if (!m_shared)
+    return;
+  const std::string sealed = seal_message(m_key, message);
+  const std::lock_guard<std::mutex> lock(m_shared->mutex);
+  m_shared->to_send.push_back(sealed);
+}
+
+std::vector<std::vector<uint8_t>>
+MeetingPoint::take_messages()
+{
+  std::vector<std::string> sealed;
+  if (m_shared)
+  {
+    const std::lock_guard<std::mutex> lock(m_shared->mutex);
+    sealed.swap(m_shared->received);
+  }
+  std::vector<Bytes> out;
+  for (const auto& text : sealed)
+    if (auto message = open_message(m_key, text))
+      out.push_back(std::move(*message));
+  return out;
+}
+
+std::optional<std::vector<RawAddress>>
+MeetingPoint::get_stun_servers() const
+{
+  if (!m_shared)
+    return std::nullopt;
+  const std::lock_guard<std::mutex> lock(m_shared->mutex);
+  return m_shared->stun_servers;
+}
+
+// ----------------------------------------------------------- InternetLink
+
+namespace {
+
+/** Client: "I want to join, here is where I am". */
+constexpr uint8_t MESSAGE_ASK = 1;
+/** Host: "come in, here is where I am". */
+constexpr uint8_t MESSAGE_ANSWER = 2;
+constexpr size_t MESSAGE_HEADER = 11;
+constexpr size_t MAX_ADDRESSES = 8;
+
+constexpr auto SETUP_TIMEOUT = seconds(15);
+constexpr auto ASK_INTERVAL = seconds(4);
+constexpr auto ASK_TIMEOUT = seconds(25);
+constexpr auto WAY_TIMEOUT = seconds(12);
+/** Host: how many may ask within a minute, so nobody can flood it. */
+constexpr size_t MAX_ASKS = 20;
+
+const std::string NO_INTERNET = "Could not reach the internet. Check this computer's connection or firewall.";
+
+struct LinkMessage
+{
+  uint8_t kind = 0;
+  uint64_t attempt = 0;
+  bool strict = false;
+  std::vector<RawAddress> addresses;
+};
+
+std::optional<LinkMessage>
+parse_message(const Bytes& data)
+{
+  if (data.size() < MESSAGE_HEADER)
+    return std::nullopt;
+  LinkMessage out;
+  out.kind = data[0];
+  out.attempt = get(data.data() + 1, 8);
+  out.strict = data[9] != 0;
+  const size_t count = data[10];
+  if (count > MAX_ADDRESSES || data.size() != MESSAGE_HEADER + count * 6)
+    return std::nullopt;
+  for (size_t i = 0; i < count; ++i)
+  {
+    const uint8_t* at = data.data() + MESSAGE_HEADER + i * 6;
+    const RawAddress address{ static_cast<uint32_t>(get(at, 4)), static_cast<uint16_t>(get(at + 4, 2)) };
+    const uint32_t first = address.ip >> 24;
+    if (address.port != 0 && first != 0 && first < 224) // No broadcasts or multicasts.
+      out.addresses.push_back(address);
+  }
+  return out;
+}
+
+} // namespace
+
+InternetLink::InternetLink() :
+  m_state(State::OFF),
+  m_text(),
+  m_hosting(false),
+  m_room(0),
+  m_meeting(),
+  m_finder(),
+  m_puncher(),
+  m_started_at(),
+  m_answered(),
+  m_attempt(0),
+  m_ask_at(),
+  m_answered_at(),
+  m_way()
+{
+}
+
+bool
+InternetLink::is_available()
+{
+#ifdef NETPLAY_HAVE_INTERNET
+  return true;
+#else
+  return false;
+#endif
+}
+
+void
+InternetLink::set(State state, const std::string& text)
+{
+  if (m_state == state && m_text == text)
+    return;
+  m_state = state;
+  m_text = text;
+}
+
+void
+InternetLink::open_room()
+{
+  join_room(make_room());
+  m_hosting = true;
+  if (m_state == State::WORKING)
+    set(State::WORKING, "Getting a code...");
+}
+
+void
+InternetLink::join_room(uint64_t room)
+{
+  m_hosting = false;
+  m_room = room;
+  m_finder = AddressFinder();
+  m_puncher.clear();
+  m_answered.clear();
+  m_attempt = random_bits();
+  m_started_at = RawClock::now();
+  m_ask_at = m_started_at;
+  m_answered_at.reset();
+  m_way = RawAddress();
+  m_meeting.start(room);
+  if (m_meeting.is_running())
+    set(State::WORKING, "Looking for the lobby...");
+  else
+    set(State::FAILED, is_available() ? "The network is not available." : "This build can't play over the internet.");
+}
+
+void
+InternetLink::stop()
+{
+  m_meeting.stop();
+  m_puncher.clear();
+  set(State::OFF, "");
+}
+
+void
+InternetLink::shutdown()
+{
+  stop();
+  m_meeting.shutdown();
 }
 
 std::string
-PortOpener::get_text() const
+InternetLink::get_code() const
 {
-  if (!m_shared)
-    return "";
-  const std::lock_guard<std::mutex> lock(m_shared->mutex);
-  return m_shared->stopping ? "" : m_shared->text;
+  return m_hosting && m_state == State::OPEN ? encode_room_code(m_room) : "";
 }
 
-std::string
-PortOpener::get_join_code() const
+void
+InternetLink::update(uint16_t local_port, const RawSend& send)
 {
-  if (!m_shared)
-    return "";
-  const std::lock_guard<std::mutex> lock(m_shared->mutex);
-  return m_shared->stopping ? "" : m_shared->code;
+  if (!m_meeting.is_running() || m_state == State::FOUND || (m_state == State::FAILED && !m_hosting))
+    return;
+
+  const auto now = RawClock::now();
+  if (!m_finder.is_started())
+    if (const auto servers = m_meeting.get_stun_servers())
+      m_finder.start(*servers, now);
+  m_finder.update(now, send);
+
+  if (m_hosting)
+    update_host(now, local_port);
+  else
+    update_client(now, local_port);
+  m_puncher.update(now, send);
+}
+
+void
+InternetLink::update_host(RawClock::time_point now, uint16_t local_port)
+{
+  if (m_state != State::OPEN)
+  {
+    if (m_meeting.is_connected() && m_finder.is_done(now) && !m_finder.get_addresses().empty())
+      set(State::OPEN, m_finder.is_strict()
+        ? "Friends can join with the code " + encode_room_code(m_room) + ". Your router is strict, so it may not "
+          "work for everyone; if it does not, let a friend host."
+        : "Friends can join with the code " + encode_room_code(m_room));
+    else if (now - m_started_at > SETUP_TIMEOUT)
+      set(State::FAILED, NO_INTERNET); // Keeps trying.
+  }
+
+  m_answered.erase(std::remove_if(m_answered.begin(), m_answered.end(),
+                                  [now](const Answered& a) { return now - a.at > seconds(60); }), m_answered.end());
+  for (const auto& data : m_meeting.take_messages())
+  {
+    const auto message = parse_message(data);
+    if (!message || message->kind != MESSAGE_ASK || m_answered.size() >= MAX_ASKS)
+      continue;
+    if (std::any_of(m_answered.begin(), m_answered.end(), [&](const Answered& a) {
+          return a.attempt == message->attempt && now - a.at < seconds(2); }))
+      continue;
+    m_answered.push_back({ message->attempt, now });
+    m_puncher.start(make_token(message->attempt), message->addresses, now);
+    m_meeting.send(make_message(MESSAGE_ANSWER, message->attempt, local_port));
+  }
+}
+
+void
+InternetLink::update_client(RawClock::time_point now, uint16_t local_port)
+{
+  for (const auto& data : m_meeting.take_messages())
+  {
+    const auto message = parse_message(data);
+    if (!message || message->kind != MESSAGE_ANSWER || message->attempt != m_attempt)
+      continue;
+    if (!m_answered_at)
+    {
+      m_answered_at = now;
+      const bool strict = message->strict || m_finder.is_strict();
+      log_warning << "Netplay: the host answered, opening a way through"
+                  << (strict ? " (a router is strict)" : "") << std::endl;
+      set(State::WORKING, "Found the lobby, connecting...");
+    }
+    m_puncher.start(make_token(m_attempt), message->addresses, now);
+  }
+
+  if (const auto way = m_puncher.get_way(make_token(m_attempt)))
+  {
+    m_way = *way;
+    set(State::FOUND, "Connecting to the host...");
+    return;
+  }
+
+  if (m_answered_at)
+  {
+    if (now - *m_answered_at > WAY_TIMEOUT)
+      set(State::FAILED, m_finder.is_strict()
+        ? "Found the lobby, but your router does not allow a direct connection. Try another connection, such as a "
+          "phone's hotspot, or host the game yourself."
+        : "Found the lobby, but the routers do not allow a direct connection. Let someone else host, or try another "
+          "connection.");
+    return;
+  }
+
+  if (now - m_started_at > ASK_TIMEOUT)
+  {
+    set(State::FAILED, m_meeting.is_connected()
+      ? "No lobby answered to this code. Check the code, and that the host's lobby is open with internet play on."
+      : NO_INTERNET);
+    return;
+  }
+
+  if (m_meeting.is_connected() && m_finder.is_done(now) && now >= m_ask_at)
+  {
+    m_ask_at = now + ASK_INTERVAL;
+    m_meeting.send(make_message(MESSAGE_ASK, m_attempt, local_port));
+  }
+}
+
+bool
+InternetLink::receive(const RawAddress& from, const uint8_t* data, size_t size, const RawSend& send)
+{
+  return m_puncher.receive(from, data, size, send) || m_finder.receive(from, data, size);
+}
+
+std::vector<uint8_t>
+InternetLink::make_message(uint8_t kind, uint64_t attempt, uint16_t local_port) const
+{
+  std::vector<RawAddress> addresses = m_finder.get_addresses();
+  for (const uint32_t ip : local_addresses())
+    addresses.push_back({ ip, local_port });
+  if (addresses.size() > MAX_ADDRESSES)
+    addresses.resize(MAX_ADDRESSES);
+
+  Bytes out;
+  put(out, kind, 1);
+  put(out, attempt, 8);
+  put(out, m_finder.is_strict() ? 1 : 0, 1);
+  put(out, addresses.size(), 1);
+  for (const auto& address : addresses)
+  {
+    put(out, address.ip, 4);
+    put(out, address.port, 2);
+  }
+  return out;
+}
+
+HolePuncher::Token
+InternetLink::make_token(uint64_t attempt) const
+{
+  Bytes data = to_bytes(std::string("way"));
+  put(data, attempt, 8);
+  const Digest digest = hmac_sha256(to_bytes(m_meeting.get_key()), data);
+  HolePuncher::Token token{};
+  std::copy_n(digest.begin(), token.size(), token.begin());
+  return token;
 }
 
 } // namespace netplay

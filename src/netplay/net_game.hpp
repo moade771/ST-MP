@@ -162,10 +162,10 @@ public:
   bool is_discoverable() const { return m_responder.is_running(); }
 
   // ---- Playing over the internet
-  /** Host: ask the router to let friends in from the internet, or stop. */
+  /** Host: let friends in from the internet with a room code, or stop. */
   void set_internet(bool enabled);
-  /** How opening the router went: state, a line of text and the join code. */
-  const PortOpener& get_port_opener() const { return m_port_opener; }
+  /** How that is going: state, a line of text and the code. */
+  const InternetLink& get_internet() const { return m_internet; }
 
   // ---- Lobby
   std::vector<LobbyPeer> get_lobby_peers() const;
@@ -270,6 +270,9 @@ private:
   };
   void host_check_hash(uint8_t peer_id, uint32_t frame, uint64_t hash, bool is_worldmap);
   void on_desync(uint32_t frame, const std::string& who);
+  /** Sends InternetLink's packets from our port, and offers it what arrives. */
+  void connect_internet();
+  void update_internet();
   void run_automation();
   void write_result(const std::string& text);
 
@@ -392,8 +395,8 @@ private:
   std::vector<uint32_t> m_bot_held;
   std::vector<int> m_bot_timer;
 
-  PortOpener m_port_opener;
-  PortOpener::State m_port_state; ///< As last reported in the log
+  InternetLink m_internet;
+  std::string m_internet_text; ///< As last reported in the log
   DiscoveryResponder m_responder;
   DiscoveryFinder m_finder;
 

@@ -174,7 +174,7 @@ NetLobbyScreen::send_chat()
 void
 NetLobbyScreen::copy_code()
 {
-  const std::string code = NetGame::get().get_port_opener().get_join_code();
+  const std::string code = NetGame::get().get_internet().get_code();
   if (!code.empty() && SDL_SetClipboardText(code.c_str()))
     m_copied_at = g_real_time;
 }
@@ -246,7 +246,9 @@ NetLobbyScreen::draw_connecting()
             palette::TEXT, ALIGN_CENTER);
   if (joining)
   {
-    m_ui.spinner(Vector(center, top + 98.0f), 20.0f);
+    m_ui.spinner(Vector(center, top + 86.0f), 20.0f);
+    m_ui.text(m_ui.small_font, m_ui.fit(m_ui.small_font, game.get_status_text(), w - 48.0f),
+              Vector(center, top + 122.0f), palette::DIM, ALIGN_CENTER);
   }
   else
   {
@@ -356,26 +358,26 @@ NetLobbyScreen::draw_level(const Rectf& rect, const std::vector<NetGame::LobbyPe
 std::string
 NetLobbyScreen::invite_text() const
 {
-  const auto& opener = NetGame::get().get_port_opener();
-  if (opener.get_state() == PortOpener::State::OFF)
+  const auto& link = NetGame::get().get_internet();
+  if (link.get_state() == InternetLink::State::OFF)
     return "On your network, friends see this lobby by themselves. Switch on internet play to get a code for "
-           "friends elsewhere.";
-  return opener.get_join_code().empty() ? opener.get_text() : "";
+           "friends elsewhere; no router settings needed.";
+  return link.get_code().empty() ? link.get_text() : "";
 }
 
 void
 NetLobbyScreen::draw_invite(const Rectf& rect)
 {
   auto& game = NetGame::get();
-  const auto& opener = game.get_port_opener();
-  const auto state = opener.get_state();
-  const std::string code = opener.get_join_code();
+  const auto& link = game.get_internet();
+  const auto state = link.get_state();
+  const std::string code = link.get_code();
   m_ui.panel(rect);
 
   const float left = rect.get_left() + 14.0f;
   const float right = rect.get_right() - 14.0f;
   const float top = rect.get_top();
-  const bool on = state != PortOpener::State::OFF;
+  const bool on = state != InternetLink::State::OFF;
   const float label_left = right - 60.0f - m_ui.small_font->get_text_width("Internet play");
   const bool has_room = m_ui.heading_font->get_text_width("Invite friends") < label_left - left;
   m_ui.text(m_ui.heading_font, has_room ? "Invite friends" : "Invite", Vector(left, top + 8.0f), palette::TEXT);
@@ -395,14 +397,14 @@ NetLobbyScreen::draw_invite(const Rectf& rect)
     return;
   }
 
-  if (state == PortOpener::State::WORKING)
+  if (state == InternetLink::State::WORKING)
   {
     m_ui.spinner(Vector(left + 14.0f, area.get_top() + 20.0f), 10.0f);
     m_ui.paragraph(m_ui.small_font, invite_text(), Rectf(left + 38.0f, area.get_top() + 12.0f, right, area.get_bottom()),
                    palette::TEXT);
     return;
   }
-  m_ui.paragraph(m_ui.small_font, invite_text(), area, state == PortOpener::State::FAILED ? palette::BAD : palette::DIM);
+  m_ui.paragraph(m_ui.small_font, invite_text(), area, state == InternetLink::State::FAILED ? palette::BAD : palette::DIM);
 }
 
 void

@@ -504,24 +504,23 @@ test_sessions(Report& r)
 }
 
 void
-test_join_codes(Report& r)
+test_room_codes(Report& r)
 {
-  r.section("Join codes");
+  r.section("Room codes");
 
-  const std::string code = encode_join_code("203.0.113.7", 3474);
-  const auto back = decode_join_code(code);
-  r.check(code.size() == 13 && back && back->host == "203.0.113.7" && back->port == 3474, "a join code round-trips");
-  const auto last = decode_join_code(encode_join_code("255.255.255.255", 65535));
-  r.check(last && last->host == "255.255.255.255" && last->port == 65535, "the largest address round-trips");
-  r.check(encode_join_code("example.org", 3474).empty() && encode_join_code("1.2.3", 1).empty() &&
-          encode_join_code("1.2.3.256", 1).empty(), "only IPv4 addresses get a code");
+  const uint64_t room = make_room();
+  const std::string code = encode_room_code(room);
+  r.check(code.size() == 14 && decode_room_code(code) == room, "a room code round-trips");
+  const uint64_t last = (uint64_t(1) << 53) - 1;
+  r.check(decode_room_code(encode_room_code(last)) == last && decode_room_code(encode_room_code(0)) == uint64_t(0),
+          "the largest and smallest rooms round-trip");
+  r.check(make_room() != make_room(), "rooms differ");
 
   std::string sloppy = " ";
   for (const char c : code)
     if (c != '-')
       sloppy += static_cast<char>(c == '0' ? 'o' : c == '1' ? 'l' : std::tolower(static_cast<unsigned char>(c)));
-  const HostAddress forgiving = parse_host_address(sloppy + "\n", 1);
-  r.check(forgiving.host == "203.0.113.7" && forgiving.port == 3474, "case, dashes and lookalikes do not matter");
+  r.check(decode_room_code(sloppy + "\n") == room, "case, dashes and lookalikes do not matter");
 
   int missed = 0;
   for (size_t i = 0; i < code.size(); ++i)
@@ -530,18 +529,157 @@ test_join_codes(Report& r)
       {
         std::string typo = code;
         typo[i] = c;
-        if (decode_join_code(typo))
+        if (decode_room_code(typo))
           ++missed;
       }
   r.check(missed == 0, "every single mistyped character is noticed");
+  r.check(!decode_room_code("192.168.1.5") && !decode_room_code("example.org") && !decode_room_code(""),
+          "addresses are not taken for codes");
 
   const HostAddress plain = parse_host_address("192.168.1.5", 3474);
   const HostAddress with_port = parse_host_address("example.org:4000", 3474);
   r.check(plain.host == "192.168.1.5" && plain.port == 3474 && with_port.host == "example.org" &&
           with_port.port == 4000, "addresses work with and without a port");
-  r.check(is_public_address("8.8.8.8") && !is_public_address("192.168.0.1") && !is_public_address("10.1.2.3") &&
-          !is_public_address("100.64.0.1") && !is_public_address("172.20.0.1") && !is_public_address("nonsense"),
-          "private and shared addresses are recognized");
+}
+
+void
+test_encryption(Report& r)
+{
+  r.section("Encrypted messages");
+
+  const auto bytes = [](const std::string& text) { return std::vector<uint8_t>(text.begin(), text.end()); };
+  const auto hex = [](const Digest& digest) {
+    std::string out;
+    for (const uint8_t b : digest)
+    {
+      out += "0123456789abcdef"[b >> 4];
+      out += "0123456789abcdef"[b & 15];
+    }
+    return out;
+  };
+  r.check(hex(sha256(bytes("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256 gives the standard's example");
+  r.check(hex(hmac_sha256(bytes("Jefe"), bytes("what do ya want for nothing?"))) ==
+          "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "HMAC gives RFC 4231's example");
+
+  const Digest key = sha256(bytes("key"));
+  const std::vector<uint8_t> plain = bytes("a message longer than one block of 32 bytes, to be sure");
+  const std::string sealed = seal_message(key, plain);
+  const auto opened = open_message(key, sealed);
+  r.check(opened && *opened == plain, "a message round-trips");
+  r.check(seal_message(key, plain) != sealed, "the same message never looks the same twice");
+  r.check(!open_message(sha256(bytes("other")), sealed), "another key does not open it");
+  std::string changed = sealed;
+  changed[40] = changed[40] == '0' ? '1' : '0';
+  r.check(!open_message(key, changed) && !open_message(key, "") && !open_message(key, "xyz"),
+          "changed or broken messages are refused");
+}
+
+/** Pretend home routers with a player behind each, to test AddressFinder and
+    HolePuncher against. Packets arrive at the next step. */
+class PretendInternet final
+{
+public:
+  struct Player
+  {
+    uint32_t ip;  ///< The router's public address
+    bool strict;  ///< Another public port for every destination
+    AddressFinder finder{};
+    HolePuncher puncher{};
+    /** Public port and who was sent to from it: only they may answer. */
+    std::vector<std::pair<uint16_t, RawAddress>> openings{};
+  };
+
+  struct Packet { RawAddress from; RawAddress to; std::vector<uint8_t> data; };
+
+  static bool can_connect(bool first_strict, bool second_strict, bool second_tries)
+  {
+    PretendInternet net;
+    net.m_players = { { 0x01010101, first_strict }, { 0x02020202, second_strict } };
+    auto now = RawClock::now();
+    for (auto& player : net.m_players)
+      player.finder.start({ { STUN_IP, 1 }, { STUN_IP, 2 } }, now);
+    for (int i = 0; i < 10; ++i)
+      net.step(now);
+
+    HolePuncher::Token token{};
+    token[0] = 7;
+    net.m_players[0].puncher.start(token, net.m_players[1].finder.get_addresses(), now);
+    if (second_tries)
+      net.m_players[1].puncher.start(token, net.m_players[0].finder.get_addresses(), now);
+    for (int i = 0; i < 100; ++i)
+      net.step(now);
+    return net.m_players[0].puncher.get_way(token).has_value();
+  }
+
+private:
+  static constexpr uint32_t STUN_IP = 0x09090909;
+
+  RawSend sender(Player& player)
+  {
+    return [this, &player](const RawAddress& to, const std::vector<uint8_t>& data) {
+      auto& openings = player.openings;
+      const auto known = std::find_if(openings.begin(), openings.end(), [&](const auto& o) { return o.second == to; });
+      uint16_t port = 5000;
+      if (known != openings.end())
+        port = known->first;
+      else
+      {
+        if (player.strict)
+          port = static_cast<uint16_t>(port + openings.size() + 1);
+        openings.push_back({ port, to });
+      }
+      m_wire.push_back({ { player.ip, port }, to, data });
+    };
+  }
+
+  void step(RawClock::time_point& now)
+  {
+    now += std::chrono::milliseconds(50);
+    for (auto& player : m_players)
+    {
+      player.finder.update(now, sender(player));
+      player.puncher.update(now, sender(player));
+    }
+    std::vector<Packet> arriving;
+    arriving.swap(m_wire);
+    for (const auto& packet : arriving)
+    {
+      if (packet.to.ip == STUN_IP)
+      {
+        std::vector<uint8_t> answer = { 1, 1, 0, 12 };
+        answer.insert(answer.end(), packet.data.begin() + 4, packet.data.end());
+        const uint32_t port = packet.from.port ^ 0x2112u;
+        const uint32_t ip = packet.from.ip ^ 0x2112A442;
+        for (const uint32_t b : { 0u, 0x20u, 0u, 8u, 0u, 1u, port >> 8u, port & 255u, ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255 })
+          answer.push_back(static_cast<uint8_t>(b));
+        m_wire.push_back({ packet.to, packet.from, answer });
+        continue;
+      }
+      for (auto& player : m_players)
+      {
+        const std::pair<uint16_t, RawAddress> opening(packet.to.port, packet.from);
+        if (player.ip != packet.to.ip ||
+            std::find(player.openings.begin(), player.openings.end(), opening) == player.openings.end())
+          continue; // The router blocks it.
+        if (!player.puncher.receive(packet.from, packet.data.data(), packet.data.size(), sender(player)))
+          player.finder.receive(packet.from, packet.data.data(), packet.data.size());
+      }
+    }
+  }
+
+private:
+  std::vector<Player> m_players{};
+  std::vector<Packet> m_wire{};
+};
+
+void
+test_hole_punching(Report& r)
+{
+  r.section("Direct connections through routers");
+  r.check(PretendInternet::can_connect(false, false, true), "two normal routers let each other in");
+  r.check(!PretendInternet::can_connect(false, false, false), "nobody gets in unless both sides try");
+  r.check(!PretendInternet::can_connect(true, true, true), "two strict routers can't be connected (known limit)");
 }
 
 void
@@ -615,7 +753,9 @@ run_net_selftest(const std::string& result_path)
   test_protocol(report);
   test_sessions(report);
   test_discovery(report);
-  test_join_codes(report);
+  test_room_codes(report);
+  test_encryption(report);
+  test_hole_punching(report);
 
   const std::string text = report.text();
   std::cout << text << std::flush;

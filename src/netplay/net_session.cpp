@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <set>
 
 #include "util/log.hpp"
@@ -167,6 +168,7 @@ struct NetSession::Impl
   std::vector<PeerInfo> peers; ///< Everyone, us included
   std::vector<Remote> remotes; ///< Host only
   std::vector<Event> events;
+  RawHandler raw_handler;
   /** Host: ids already handed out. Never reused during a session, so a
       reconnecting machine cannot inherit the slot of a dropped one. */
   std::set<uint8_t> used_ids;
@@ -542,6 +544,7 @@ struct NetSession::Impl
   {
     if (host)
     {
+      raw_receivers().erase(host);
       enet_host_destroy(host);
       host = nullptr;
     }
@@ -552,6 +555,63 @@ struct NetSession::Impl
       enet_release();
       enet_acquired = false;
     }
+  }
+
+  /** ENet gives its callback nothing but the host, so look ourselves up. */
+  static std::map<ENetHost*, Impl*>& raw_receivers()
+  {
+    static std::map<ENetHost*, Impl*> receivers;
+    return receivers;
+  }
+
+  static int ENET_CALLBACK on_raw_packet(ENetHost* enet_host, ENetEvent*)
+  {
+    const auto it = raw_receivers().find(enet_host);
+    if (it == raw_receivers().end() || !it->second->raw_handler)
+      return 0;
+    const RawAddress from{ ENET_NET_TO_HOST_32(enet_host->receivedAddress.host), enet_host->receivedAddress.port };
+    return it->second->raw_handler(from, enet_host->receivedData, enet_host->receivedDataLength) ? 1 : 0;
+  }
+
+  /** Once the port is open. */
+  void setup_host()
+  {
+    disable_udp_connreset(host);
+    raw_receivers()[host] = this;
+    host->intercept = on_raw_packet;
+  }
+
+  /** Client: opens a port of the system's choice. */
+  bool open_client_port()
+  {
+    ENetAddress any;
+    any.host = ENET_HOST_ANY;
+    any.port = 0;
+    host = enet_host_create(&any, 1, CHANNEL_COUNT, 0, 0);
+    if (!host)
+    {
+      fail("Could not create a network socket");
+      destroy_host();
+      return false;
+    }
+    setup_host();
+    return true;
+  }
+
+  bool connect(const ENetAddress& address)
+  {
+    server = enet_host_connect(host, &address, CHANNEL_COUNT, 0);
+    if (!server)
+      return false;
+
+    // ENet resends with doubling waits and only checks the timeout when a
+    // resend is due (about 0.5, 1.5, 3.5, 7.5, 15.5 s after sending).
+    // A host that has just opened its lobby can take a few seconds to finish
+    // loading the screen before it services the network, so keep trying long
+    // enough to cover that instead of failing a join that would have worked.
+    // Raised once we are in (see WELCOME).
+    enet_peer_timeout(server, 0, 5000, 15000);
+    return true;
   }
 
   bool begin(Role new_role, const std::string& name, int local_players)
@@ -609,7 +669,7 @@ NetSession::host(uint16_t port, const std::string& name, int local_players)
     d.destroy_host();
     return false;
   }
-  disable_udp_connreset(d.host);
+  d.setup_host();
 
   d.self.id = HOST_PEER_ID;
   if (d.self.name.find_first_not_of(' ') == std::string::npos)
@@ -636,31 +696,14 @@ NetSession::join(const std::string& address_text, uint16_t port, const std::stri
   }
   address.port = port;
 
-  d.host = enet_host_create(nullptr, 1, CHANNEL_COUNT, 0, 0);
-  if (!d.host)
-  {
-    d.fail("Could not create a network socket");
-    d.destroy_host();
+  if (!d.open_client_port())
     return false;
-  }
-  disable_udp_connreset(d.host);
-
-  d.server = enet_host_connect(d.host, &address, CHANNEL_COUNT, 0);
-  if (!d.server)
+  if (!d.connect(address))
   {
     d.fail("Could not start connecting to '" + address_text + "'");
     d.destroy_host();
     return false;
   }
-
-  // ENet resends with doubling waits and only checks the timeout when a
-  // resend is due (about 0.5, 1.5, 3.5, 7.5, 15.5 s after sending). A 3 s
-  // limit therefore gives up on an unreachable host at about 3.5 s, rather
-  // than ENet's default of up to 30 s. Raised once we are in (see WELCOME).
-  // A host that has just opened its lobby can take a few seconds to finish
-  // loading the screen before it services the network, so keep trying long
-  // enough to cover that instead of failing a join that would have worked.
-  enet_peer_timeout(d.server, 0, 5000, 15000);
 
   d.state = State::CONNECTING;
   log_warning << "Netplay: joining " << address_text << ":" << port << std::endl;
@@ -848,6 +891,70 @@ NetSession::get_total_players() const
   return total;
 }
 
+bool
+NetSession::prepare_join(const std::string& name, int local_players)
+{
+  Impl& d = *m_impl;
+  if (!d.begin(Role::CLIENT, name, local_players) || !d.open_client_port())
+    return false;
+  d.state = State::CONNECTING;
+  return true;
+}
+
+void
+NetSession::connect_to(const RawAddress& raw)
+{
+  Impl& d = *m_impl;
+  if (d.role != Role::CLIENT || d.state != State::CONNECTING || d.server)
+    return;
+  ENetAddress address;
+  address.host = ENET_HOST_TO_NET_32(raw.ip);
+  address.port = raw.port;
+  if (!d.connect(address))
+    fail_join("Could not start connecting to the host");
+}
+
+void
+NetSession::fail_join(const std::string& reason)
+{
+  Impl& d = *m_impl;
+  if (d.state != State::CONNECTING)
+    return;
+  d.fail(reason);
+  d.events.push_back({ Event::Type::DISCONNECTED, HOST_PEER_ID, reason });
+}
+
+void
+NetSession::set_raw_handler(const RawHandler& handler)
+{
+  m_impl->raw_handler = handler;
+}
+
+void
+NetSession::send_raw(const RawAddress& raw, const std::vector<uint8_t>& data)
+{
+  Impl& d = *m_impl;
+  if (!d.host || data.empty())
+    return;
+  ENetAddress address;
+  address.host = ENET_HOST_TO_NET_32(raw.ip);
+  address.port = raw.port;
+  ENetBuffer buffer;
+  buffer.data = const_cast<uint8_t*>(data.data()); // Only read from.
+  buffer.dataLength = data.size();
+  enet_socket_send(d.host->socket, &address, &buffer, 1);
+}
+
+uint16_t
+NetSession::get_local_port() const
+{
+  // ENetHost::address keeps what was asked for, which is 0 for clients.
+  ENetAddress address;
+  if (!m_impl->host || enet_socket_get_address(m_impl->host->socket, &address) != 0)
+    return 0;
+  return address.port;
+}
+
 uint16_t
 NetSession::get_port() const
 {
@@ -897,6 +1004,12 @@ uint8_t NetSession::get_local_id() const { return 0; }
 std::vector<NetSession::Peer> NetSession::get_peers() const { return {}; }
 int NetSession::get_total_players() const { return 0; }
 uint16_t NetSession::get_port() const { return 0; }
+bool NetSession::prepare_join(const std::string&, int) { return false; }
+void NetSession::connect_to(const RawAddress&) {}
+void NetSession::fail_join(const std::string&) {}
+void NetSession::set_raw_handler(const RawHandler&) {}
+void NetSession::send_raw(const RawAddress&, const std::vector<uint8_t>&) {}
+uint16_t NetSession::get_local_port() const { return 0; }
 void NetSession::set_max_machines(int) {}
 void NetSession::override_versions(std::optional<uint32_t>, std::optional<std::string>) {}
 

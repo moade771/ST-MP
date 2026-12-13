@@ -16,11 +16,13 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "netplay/net_internet.hpp"
 #include "netplay/net_protocol.hpp"
 
 namespace netplay {
@@ -91,6 +93,21 @@ public:
 
   /** Starts joining a host by name or IP address. Completion comes later, as an event. */
   bool join(const std::string& address, uint16_t port, const std::string& name, int local_players);
+
+  /** Like join(), but the host's address is not known yet: only opens the
+      port. Continue with connect_to() or fail_join(). */
+  bool prepare_join(const std::string& name, int local_players);
+  void connect_to(const RawAddress& address);
+  void fail_join(const std::string& reason);
+
+  /** Packets that are not the session's own, on the same UDP port (see
+      InternetLink). The handler sees every packet first and returns whether
+      it was for it. */
+  using RawHandler = std::function<bool (const RawAddress&, const uint8_t*, size_t)>;
+  void set_raw_handler(const RawHandler& handler);
+  void send_raw(const RawAddress& address, const std::vector<uint8_t>& data);
+  /** Our UDP port, hosting or not (0 when neither). */
+  uint16_t get_local_port() const;
 
   /** Sends and receives. Waits up to timeout_ms for the first network event. */
   void poll(int timeout_ms = 0);
