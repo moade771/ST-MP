@@ -58,7 +58,7 @@ namespace netplay {
 
 namespace {
 
-constexpr size_t MAX_LOG_LINES = 10;
+constexpr size_t MAX_LOG_LINES = 50;
 /** Inputs further ahead than this are refused (a broken or hostile peer). */
 constexpr uint32_t MAX_FRAMES_AHEAD = 600;
 /** Old checksums kept for comparing late arrivals. */
@@ -214,7 +214,6 @@ NetGame::NetGame() :
   m_port_state(PortOpener::State::OFF),
   m_responder(),
   m_finder(),
-  m_search_listener(),
   m_automation(),
   m_automation_done_at(),
   m_automation_finishing(false),
@@ -374,8 +373,28 @@ NetGame::reset_lobby()
 void
 NetGame::add_log(const std::string& line)
 {
+  LogEntry entry;
+  entry.text = line;
+  add_entry(std::move(entry));
+}
+
+void
+NetGame::add_chat(uint8_t peer_id, const std::string& text)
+{
+  LogEntry entry;
+  entry.text = text;
+  entry.peer_id = peer_id;
+  entry.name = peer_name(peer_id);
+  add_entry(std::move(entry));
+}
+
+void
+NetGame::add_entry(LogEntry entry)
+{
+  const std::string line = entry.peer_id >= 0 ? entry.name + ": " + entry.text : entry.text;
   log_warning << "Netplay: " << line << std::endl;
-  m_log.push_back(line);
+  entry.time = std::chrono::steady_clock::now();
+  m_log.push_back(std::move(entry));
   while (m_log.size() > MAX_LOG_LINES)
     m_log.pop_front();
   m_recent.emplace_back(std::chrono::steady_clock::now(), line);
@@ -816,8 +835,8 @@ NetGame::pump()
     }
   }
 
-  if (m_finder.is_running() && m_finder.poll() && m_search_listener)
-    m_search_listener();
+  if (m_finder.is_running())
+    m_finder.poll();
 
   if (!m_session)
     return;
@@ -988,7 +1007,7 @@ NetGame::handle_event(const NetSession::Event& event)
       break;
 
     case Type::CHAT:
-      add_log(peer_name(event.peer_id) + ": " + event.text);
+      add_chat(event.peer_id, event.text);
       break;
 
     case Type::REJECTED:

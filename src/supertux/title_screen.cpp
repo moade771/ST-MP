@@ -84,6 +84,9 @@ TitleScreen::setup()
   }
 
   refresh_level();
+  // Screens shown in between (the multiplayer lobby) may have played their own.
+  if (m_fully_initialized && Sector::current())
+    Sector::current()->get_singleton_by_type<MusicObject>().resume_music(true);
   MenuManager::instance().set_menu(MenuStorage::MAIN_MENU);
   ScreenManager::current()->set_screen_fade(std::make_unique<FadeToBlack>(FadeToBlack::FADEIN, 0.25f));
 

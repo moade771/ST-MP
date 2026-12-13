@@ -15,15 +15,22 @@
 
 #pragma once
 
-#include "netplay/net_menus.hpp"
+#include <map>
+#include <string>
+#include <vector>
+
+#include "netplay/net_game.hpp"
+#include "netplay/net_level_picker.hpp"
+#include "netplay/net_level_preview.hpp"
+#include "netplay/net_ui.hpp"
 #include "supertux/screen.hpp"
 
 namespace netplay {
 
 /**
- * The waiting room: who is here, their ping and whether they are ready,
- * the level the host picked, and the chat. The menu at the right holds
- * the actions. While joining it shows the connection progress instead.
+ * The waiting room: everyone stands in the snow, above them the level the
+ * host picked, the chat, and how friends can join. While joining it shows
+ * the connection progress instead.
  *
  * Games are started from here and come back here when they end.
  */
@@ -33,13 +40,48 @@ public:
   NetLobbyScreen();
 
   void setup() override;
+  void leave() override;
+  void event(const SDL_Event& event) override;
   void draw(Compositor& compositor) override;
   void update(float dt_sec, const Controller& controller) override;
   IntegrationStatus get_status() const override;
 
 private:
-  NetLobbyMenu::Kind wanted_menu() const;
-  void show_menu();
+  void ask_to_leave();
+  void send_chat();
+  void copy_code();
+
+  void draw_connecting();
+  void draw_header(const std::vector<NetGame::LobbyPeer>& peers, float left, float right);
+  void draw_level(const Rectf& rect, const std::vector<NetGame::LobbyPeer>& peers);
+  /** What to say about joining over the internet, if there is no code. */
+  std::string invite_text() const;
+  void draw_invite(const Rectf& rect);
+  void draw_chat(const Rectf& rect);
+  void draw_start(const Rectf& rect, const std::vector<NetGame::LobbyPeer>& peers);
+  void draw_players(const std::vector<NetGame::LobbyPeer>& peers, float left, float right);
+  void draw_leave_question();
+
+private:
+  NetUi m_ui;
+  WinterScene m_scene;
+  PreviewCache m_previews;
+  LevelPicker m_picker;
+  std::string m_chat;
+  bool m_asking_to_leave;
+  float m_copied_at;
+  std::map<int, float> m_arrivals; ///< When each machine joined
+  bool m_seen_peers;               ///< Those here before us do not drop in
+
+  struct ChatLine
+  {
+    std::string name; ///< Only on a message's first line
+    std::string text;
+    int peer_id;      ///< -1: not a chat message
+  };
+  std::vector<ChatLine> m_chat_lines; ///< The messages, wrapped...
+  uint32_t m_chat_revision;           ///< ...as of this state
+  float m_chat_width;                 ///< ...for this width
 
 private:
   NetLobbyScreen(const NetLobbyScreen&) = delete;

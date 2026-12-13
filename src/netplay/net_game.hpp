@@ -26,8 +26,6 @@
 #include <string>
 #include <vector>
 
-#include <functional>
-
 #include "math/fwd.hpp"
 #include "netplay/net_discovery.hpp"
 #include "netplay/net_internet.hpp"
@@ -74,6 +72,15 @@ public:
     CATCHING_UP, ///< Replaying the running game locally before joining it
     PLAYING,     ///< Lockstep game running
     ENDING       ///< Game over, waiting to be back in the lobby/worldmap
+  };
+
+  /** A line among the lobby's messages. */
+  struct LogEntry
+  {
+    std::string text;
+    int peer_id = -1;   ///< Who said it; -1 if it is not a chat message
+    std::string name;   ///< Their name at the time
+    std::chrono::steady_clock::time_point time;
   };
 
   struct LobbyPeer
@@ -151,8 +158,6 @@ public:
   void start_search();
   void stop_search();
   const std::vector<FoundGame>& get_found_games() const { return m_finder.get_games(); }
-  /** Called whenever the list of found games changes. */
-  void set_search_listener(std::function<void()> listener) { m_search_listener = std::move(listener); }
   /** Host: whether others can find this game without typing the address. */
   bool is_discoverable() const { return m_responder.is_running(); }
 
@@ -188,9 +193,7 @@ public:
   /** True while a campaign (worldmap or one of its levels) is running. */
   bool is_campaign() const { return m_campaign; }
   void send_chat(const std::string& text);
-  /** Shows a line among the messages, on this machine only. */
-  void add_note(const std::string& text) { add_log(text); }
-  const std::deque<std::string>& get_log() const { return m_log; }
+  const std::deque<LogEntry>& get_log() const { return m_log; }
   /** Changes whenever something shown in the lobby changes. */
   uint32_t get_revision() const { return m_revision; }
 
@@ -224,6 +227,8 @@ private:
 
   void reset_lobby();
   void add_log(const std::string& line);
+  void add_chat(uint8_t peer_id, const std::string& text);
+  void add_entry(LogEntry entry);
   std::string peer_name(uint8_t id) const;
   void touch() { ++m_revision; }
 
@@ -292,7 +297,7 @@ private:
 private:
   std::unique_ptr<NetSession> m_session;
   Phase m_phase;
-  std::deque<std::string> m_log;
+  std::deque<LogEntry> m_log;
   /** Recent log lines with when they came, shown over the game for a while. */
   std::deque<std::pair<std::chrono::steady_clock::time_point, std::string>> m_recent;
   std::string m_notice;     ///< Shown in the lobby (e.g. why the last game ended)
@@ -391,7 +396,6 @@ private:
   PortOpener::State m_port_state; ///< As last reported in the log
   DiscoveryResponder m_responder;
   DiscoveryFinder m_finder;
-  std::function<void()> m_search_listener;
 
   Automation m_automation;
   std::chrono::steady_clock::time_point m_automation_done_at;

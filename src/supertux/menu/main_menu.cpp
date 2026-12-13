@@ -18,7 +18,7 @@
 
 #include "audio/sound_manager.hpp"
 #include "editor/editor.hpp"
-#include "netplay/net_menus.hpp"
+#include "netplay/net_home_screen.hpp"
 #include "gui/dialog.hpp"
 #include "gui/menu_item.hpp"
 #include "gui/menu_manager.hpp"
@@ -125,7 +125,8 @@ MainMenu::menu_action(MenuItem& item)
 	    break;
 
     case MNID_LAN_MULTIPLAYER:
-      MenuManager::instance().push_menu(std::make_unique<netplay::NetMenu>());
+      MenuManager::instance().clear_menu_stack();
+      ScreenManager::current()->push_screen(std::make_unique<netplay::NetHomeScreen>());
       break;
 
     case MNID_CREDITS:

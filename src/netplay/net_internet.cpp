@@ -572,8 +572,8 @@ open_port(PortOpener::Shared& shared, uint16_t port)
   const std::string public_ip = xml_value(answer, "NewExternalIPAddress");
   if (!public_ip.empty() && !is_public_address(public_ip))
   {
-    shared.set(State::FAILED, "Your internet provider shares one address between customers, "
-                              "so friends can't reach this computer. Let one of them host.");
+    shared.set(State::FAILED, "Your router has no public address: there is another router before it, or your provider "
+                              "shares one between customers. Friends can't reach you, so let one of them host.");
     return;
   }
 
