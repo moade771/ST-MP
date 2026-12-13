@@ -61,6 +61,7 @@ CommandLineArguments::CommandLineArguments() :
   netplay_start_when(),
   netplay_auto_ready(false),
   netplay_auto_join(false),
+  netplay_internet(false),
   netplay_bot(false),
   netplay_frames(),
   netplay_pause_at(),
@@ -161,6 +162,7 @@ CommandLineArguments::print_help(const char* arg0) const
     << "  --netplay-campaign-return    (Testing) Report when a campaign level ends and the map returns" << "\n"
     << "  --netplay-start-when N       (Testing) Host: start once N computers are in and ready" << "\n"
     << "  --netplay-auto-ready         (Testing) Join: mark ready as soon as the level is known" << "\n"
+    << "  --netplay-internet           Host: ask the router to let friends join over the internet" << "\n"
     << "  --netplay-auto-join          (Testing) Join: join a game already in progress" << "\n"
     << "  --netplay-bot                (Testing) A bot plays instead of the keyboard" << "\n"
     << "  --netplay-frames N           (Testing) End the game after N frames and quit" << "\n"
@@ -421,6 +423,10 @@ CommandLineArguments::parse_args(int argc, char** argv)
     else if (arg == "--netplay-auto-join")
     {
       netplay_auto_join = true;
+    }
+    else if (arg == "--netplay-internet")
+    {
+      netplay_internet = true;
     }
     else if (arg == "--netplay-bot")
     {

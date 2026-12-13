@@ -54,6 +54,9 @@ public:
   {
     PeerInfo info;
     uint32_t ping_ms = 0; ///< Round trip to this machine, if known (0 = unknown or self)
+    /** The lowest recent ping: without the spikes a machine causes when it is
+        briefly too busy to answer (loading a level). */
+    uint32_t steady_ping_ms = 0;
     bool is_self = false;
   };
 

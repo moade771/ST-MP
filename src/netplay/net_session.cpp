@@ -94,7 +94,8 @@ send_packet(ENetPeer* peer, Channel channel, const std::vector<uint8_t>& data)
 {
   if (!peer || data.empty())
     return;
-  ENetPacket* packet = enet_packet_create(data.data(), data.size(), ENET_PACKET_FLAG_RELIABLE);
+  ENetPacket* packet = enet_packet_create(data.data(), data.size(),
+    channel == CHANNEL_FAST ? ENET_PACKET_FLAG_UNSEQUENCED : ENET_PACKET_FLAG_RELIABLE);
   if (packet && enet_peer_send(peer, channel, packet) != 0)
     enet_packet_destroy(packet); // Not queued: we still own it.
 }
@@ -116,6 +117,21 @@ disable_udp_connreset(ENetHost* host)
 #else
   (void)host;
 #endif
+}
+
+/** ENet starts throwing away unreliable packets itself when the ping goes up.
+    Ours are tiny and matter most exactly then, so never do that. */
+void
+disable_throttle(ENetPeer* peer)
+{
+  enet_peer_throttle_configure(peer, ENET_PEER_PACKET_THROTTLE_INTERVAL,
+                               ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
+}
+
+uint32_t
+steady_ping(const ENetPeer* peer)
+{
+  return std::min({ peer->roundTripTime, peer->lowestRoundTripTime, peer->lastRoundTripTime });
 }
 
 std::string
@@ -479,6 +495,10 @@ struct NetSession::Impl
     switch (event.type)
     {
       case ENET_EVENT_TYPE_CONNECT:
+        disable_throttle(event.peer);
+        // The default is 500 ms. The input delay is chosen from the ping, so
+        // get a good measurement within a second or two in the lobby.
+        enet_peer_ping_interval(event.peer, 100);
         if (role == Role::HOST)
         {
           apply_session_timeout(event.peer, patient);
@@ -805,7 +825,10 @@ NetSession::get_peers() const
     {
       for (const auto& r : d.remotes)
         if (r.greeted && r.info.id == info.id)
+        {
           p.ping_ms = r.peer->roundTripTime;
+          p.steady_ping_ms = steady_ping(r.peer);
+        }
     }
     else if (info.id == HOST_PEER_ID && d.server)
     {

@@ -16,6 +16,7 @@
 #include "netplay/net_menus.hpp"
 
 #include <algorithm>
+#include <SDL3/SDL.h>
 #include <physfs.h>
 
 #include "control/input_manager.hpp"
@@ -64,12 +65,12 @@ valid_port(int port)
 
 NetMenu::NetMenu()
 {
-  add_label("LAN Multiplayer");
+  add_label("Network Multiplayer");
   add_hl();
 
   add_textfield("Your name", &g_config->netplay_name);
-  add_textfield("Host address", &g_config->netplay_address)
-    .set_help("The IP address of the computer hosting the game (only needed to join)");
+  add_textfield("Address or code", &g_config->netplay_address)
+    .set_help("To join: the host's IP address, or the code a friend gave you (Ctrl+V pastes)");
   add_intfield("Port", &g_config->netplay_port, -1, true);
 
   const int local = InputManager::current() ? InputManager::current()->get_num_users() : 1;
@@ -78,8 +79,8 @@ NetMenu::NetMenu()
   add_hl();
   add_entry(MNID_FIND, "Find games on this network");
   add_entry(MNID_HOST, "Host a game")
-    .set_help("Others on your network join with this computer's IP address");
-  add_entry(MNID_JOIN, "Join by address");
+    .set_help("For your network; friends elsewhere can join too once you allow it in the lobby");
+  add_entry(MNID_JOIN, "Join by address or code");
   add_hl();
   add_back("Back");
 }
@@ -188,6 +189,7 @@ NetFindMenu::menu_action(MenuItem& item)
 NetLobbyMenu::NetLobbyMenu(Kind kind) :
   m_kind(kind),
   m_ready(NetGame::get().is_ready()),
+  m_internet(NetGame::get().get_port_opener().get_state() != PortOpener::State::OFF),
   m_chat()
 {
   switch (m_kind)
@@ -211,6 +213,11 @@ NetLobbyMenu::NetLobbyMenu(Kind kind) :
       add_entry(MNID_START, "Start game");
       add_entry(MNID_CHOOSE_CAMPAIGN, "Host a campaign...")
         .set_help("Everyone follows the host around a worldmap; level coins carry over");
+      add_hl();
+      add_toggle(MNID_INTERNET, "Internet play", &m_internet)
+        .set_help("Lets friends elsewhere join: asks your router to open a port until you close the lobby");
+      add_entry(MNID_COPY_CODE, "Copy the join code")
+        .set_help("The code contains your public IP address: only give it to people you trust");
       add_hl();
       add_textfield("Chat", &m_chat);
       add_entry(MNID_SEND, "Send message");
@@ -275,6 +282,20 @@ NetLobbyMenu::menu_action(MenuItem& item)
     case MNID_START:
       game.start_game(); // Logs why not, if it can't.
       break;
+
+    case MNID_INTERNET:
+      game.set_internet(m_internet);
+      break;
+
+    case MNID_COPY_CODE:
+    {
+      const std::string code = game.get_port_opener().get_join_code();
+      if (code.empty())
+        game.add_note("There is no code yet: switch on Internet play first.");
+      else if (SDL_SetClipboardText(code.c_str()))
+        game.add_note("Copied " + code + ". Paste it to your friends.");
+      break;
+    }
 
     case MNID_READY:
       game.set_ready(m_ready);

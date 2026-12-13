@@ -8,6 +8,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1
 #   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1 -Frames 4000 -Clients 2
 #   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1 -Clients 2 -LeaveAt 600
+#   powershell -ExecutionPolicy Bypass -File tools\netplay\lan_test.ps1 -Ping 80 -Loss 2   (needs Python)
 
 param(
   [string]$Exe = "",
@@ -26,7 +27,11 @@ param(
   # Host: pause everyone at this frame for PauseMs milliseconds. The game must
   # resume and stay in sync.
   [int]$PauseAt = 0,
-  [int]$PauseMs = 1500
+  [int]$PauseMs = 1500,
+  # Put a bad internet connection between the clients and the host: this much
+  # ping (ms) and this many lost packets (percent). Uses bad_network.py.
+  [int]$Ping = 0,
+  [double]$Loss = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -61,9 +66,16 @@ if (-not (Wait-NetplayLog $logMark "hosting on UDP port $Port" 120)) {
   foreach ($c in $copies) { Stop-NetplayProcess $c.Process }
   exit 1
 }
+$proxy = $null
+$joinPort = $Port
+if ($Ping -gt 0 -or $Loss -gt 0) {
+  $joinPort = $Port + 10
+  $proxy = Start-Process python -ArgumentList @("`"$PSScriptRoot\bad_network.py`"", "--listen", $joinPort, "--to", $Port,
+    "--ping", $Ping, "--loss", $Loss, "--seconds", $TimeoutSeconds) -PassThru -WindowStyle Hidden
+}
 for ($i = 1; $i -le $Clients; $i++) {
   if ($FakeDesyncAt -gt 0 -and $i -eq 1) { $env:SUPERTUX_NETPLAY_FAKE_DESYNC = "$FakeDesyncAt" } else { Remove-Item Env:SUPERTUX_NETPLAY_FAKE_DESYNC -ErrorAction SilentlyContinue }
-  $clientArgs = @("--netplay-join", "127.0.0.1", "--netplay-auto-ready")
+  $clientArgs = @("--netplay-join", "127.0.0.1", "--netplay-auto-ready", "--netplay-port", $joinPort)
   if ($LeaveAt -gt 0 -and $i -eq 1) { $clientArgs += @("--netplay-frames", $LeaveAt) }
   $copies += Start-Copy "Client$i" $clientArgs ("{0}x{1}" -f (800 + 200 * $i), (500 + 100 * $i))
 }
@@ -77,6 +89,8 @@ foreach ($c in $copies) {
     Stop-NetplayProcess $c.Process
   }
 }
+
+Stop-NetplayProcess $proxy
 
 Write-Host ""
 if ($FakeDesyncAt -gt 0) {

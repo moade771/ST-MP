@@ -808,7 +808,11 @@ Main::launch_game(const CommandLineArguments& args)
       const uint16_t port = static_cast<uint16_t>(args.netplay_port.value_or(netplay::DEFAULT_PORT));
       const std::string name = args.netplay_name.value_or(args.netplay_host ? "Host" : "Player");
       if (args.netplay_host)
+      {
         net_game.host(port, name);
+        if (args.netplay_internet)
+          net_game.set_internet(true);
+      }
       else
         net_game.join(*args.netplay_join, port, name);
       m_screen_manager->push_screen(std::make_unique<netplay::NetLobbyScreen>());

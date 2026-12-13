@@ -16,6 +16,7 @@
 #include "netplay/net_selftest.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <thread>
 #include <fstream>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "netplay/net_discovery.hpp"
+#include "netplay/net_internet.hpp"
 #include "netplay/net_messages.hpp"
 #include "netplay/net_protocol.hpp"
 #include "netplay/net_session.hpp"
@@ -179,6 +181,19 @@ test_protocol(Report& r)
   const auto frame_bytes = encode(frame);
   const auto frame_back = decode_frame(frame_bytes.data(), frame_bytes.size());
   r.check(frame_back && frame_back->frame == frame.frame && frame_back->masks == frame.masks, "FRAME round-trips");
+
+  RecentMessage recent;
+  recent.type = MessageType::RECENT_FRAMES;
+  recent.seed = 77;
+  recent.drops = 2;
+  recent.first_frame = 500;
+  recent.frames = { { 1, 2 }, { 3, 4 } };
+  auto recent_bytes = encode(recent);
+  const auto recent_back = decode_recent(recent_bytes.data(), recent_bytes.size());
+  r.check(recent_back && recent_back->type == recent.type && recent_back->seed == 77 && recent_back->drops == 2 &&
+          recent_back->first_frame == 500 && recent_back->frames == recent.frames, "RECENT_FRAMES round-trips");
+  recent_bytes.pop_back();
+  r.check(!decode_recent(recent_bytes.data(), recent_bytes.size()), "a cut-off RECENT_FRAMES is rejected");
 
   HashMessage hash{ 90, 0xFEDCBA9876543210ull, true };
   const auto hash_bytes = encode(hash);
@@ -489,6 +504,47 @@ test_sessions(Report& r)
 }
 
 void
+test_join_codes(Report& r)
+{
+  r.section("Join codes");
+
+  const std::string code = encode_join_code("203.0.113.7", 3474);
+  const auto back = decode_join_code(code);
+  r.check(code.size() == 13 && back && back->host == "203.0.113.7" && back->port == 3474, "a join code round-trips");
+  const auto last = decode_join_code(encode_join_code("255.255.255.255", 65535));
+  r.check(last && last->host == "255.255.255.255" && last->port == 65535, "the largest address round-trips");
+  r.check(encode_join_code("example.org", 3474).empty() && encode_join_code("1.2.3", 1).empty() &&
+          encode_join_code("1.2.3.256", 1).empty(), "only IPv4 addresses get a code");
+
+  std::string sloppy = " ";
+  for (const char c : code)
+    if (c != '-')
+      sloppy += static_cast<char>(c == '0' ? 'o' : c == '1' ? 'l' : std::tolower(static_cast<unsigned char>(c)));
+  const HostAddress forgiving = parse_host_address(sloppy + "\n", 1);
+  r.check(forgiving.host == "203.0.113.7" && forgiving.port == 3474, "case, dashes and lookalikes do not matter");
+
+  int missed = 0;
+  for (size_t i = 0; i < code.size(); ++i)
+    for (const char c : std::string("0123456789ABCDEFGHJKMNPQRSTVWXYZ"))
+      if (code[i] != '-' && code[i] != c)
+      {
+        std::string typo = code;
+        typo[i] = c;
+        if (decode_join_code(typo))
+          ++missed;
+      }
+  r.check(missed == 0, "every single mistyped character is noticed");
+
+  const HostAddress plain = parse_host_address("192.168.1.5", 3474);
+  const HostAddress with_port = parse_host_address("example.org:4000", 3474);
+  r.check(plain.host == "192.168.1.5" && plain.port == 3474 && with_port.host == "example.org" &&
+          with_port.port == 4000, "addresses work with and without a port");
+  r.check(is_public_address("8.8.8.8") && !is_public_address("192.168.0.1") && !is_public_address("10.1.2.3") &&
+          !is_public_address("100.64.0.1") && !is_public_address("172.20.0.1") && !is_public_address("nonsense"),
+          "private and shared addresses are recognized");
+}
+
+void
 test_discovery(Report& r)
 {
   r.section("Finding games on the network");
@@ -559,6 +615,7 @@ run_net_selftest(const std::string& result_path)
   test_protocol(report);
   test_sessions(report);
   test_discovery(report);
+  test_join_codes(report);
 
   const std::string text = report.text();
   std::cout << text << std::flush;

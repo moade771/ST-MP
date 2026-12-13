@@ -290,6 +290,45 @@ decode_input(const uint8_t* data, size_t size)
 }
 
 std::vector<uint8_t>
+encode(const RecentMessage& msg)
+{
+  ByteWriter w;
+  w.u8(static_cast<uint8_t>(msg.type));
+  w.u32(msg.seed);
+  w.u32(msg.drops);
+  w.u32(msg.first_frame);
+  const size_t count = std::min(msg.frames.size(), MAX_RECENT_FRAMES);
+  w.u8(static_cast<uint8_t>(count));
+  for (size_t i = 0; i < count; ++i)
+    write_masks(w, msg.frames[i]);
+  return w.data();
+}
+
+std::optional<RecentMessage>
+decode_recent(const uint8_t* data, size_t size)
+{
+  const auto type = peek_type(data, size);
+  if (type != MessageType::RECENT_INPUTS && type != MessageType::RECENT_FRAMES)
+    return std::nullopt;
+  auto r = open(data, size, *type);
+  if (!r)
+    return std::nullopt;
+  RecentMessage msg;
+  msg.type = *type;
+  msg.seed = r->u32();
+  msg.drops = r->u32();
+  msg.first_frame = r->u32();
+  const uint8_t count = r->u8();
+  if (count == 0 || count > MAX_RECENT_FRAMES)
+    return std::nullopt;
+  msg.frames.resize(count);
+  for (auto& masks : msg.frames)
+    if (!read_masks(*r, masks))
+      return std::nullopt;
+  return finish(*r, std::move(msg));
+}
+
+std::vector<uint8_t>
 encode(const FrameMessage& msg)
 {
   ByteWriter w;

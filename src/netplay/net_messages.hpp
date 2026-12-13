@@ -103,6 +103,21 @@ struct InputMessage
 };
 
 /** Everyone's buttons for one frame, in player order. */
+/** Most frames one RecentMessage carries. */
+constexpr size_t MAX_RECENT_FRAMES = 24;
+
+/** The last few INPUTs or FRAMEs again, in case a packet got lost. */
+struct RecentMessage
+{
+  MessageType type = MessageType::RECENT_INPUTS; ///< RECENT_INPUTS or RECENT_FRAMES
+  uint32_t seed = 0;        ///< Which game this is about (see StartMessage::seed)
+  /** RECENT_FRAMES: PLAYER_DROPs sent so far. These come on another channel, so
+      a client that has not seen them all yet must not run ahead of them. */
+  uint32_t drops = 0;
+  uint32_t first_frame = 0;
+  std::vector<std::vector<uint32_t>> frames;
+};
+
 struct FrameMessage
 {
   uint32_t frame = 0;
@@ -248,6 +263,7 @@ std::vector<uint8_t> encode(const PlayerDropMessage& msg);
 std::vector<uint8_t> encode(const PauseMessage& msg);
 std::vector<uint8_t> encode(const ReadyMessage& msg);
 std::vector<uint8_t> encode(const StartMessage& msg);
+std::vector<uint8_t> encode(const RecentMessage& msg);
 std::vector<uint8_t> encode(const InputMessage& msg);
 std::vector<uint8_t> encode(const FrameMessage& msg);
 std::vector<uint8_t> encode(const HashMessage& msg);
@@ -268,6 +284,8 @@ std::vector<uint8_t> encode(const CampaignWorldmapMessage& msg);
 std::optional<LobbyStateMessage> decode_lobby_state(const uint8_t* data, size_t size);
 std::optional<ReadyMessage> decode_ready(const uint8_t* data, size_t size);
 std::optional<StartMessage> decode_start(const uint8_t* data, size_t size);
+/** Decodes RECENT_INPUTS and RECENT_FRAMES. */
+std::optional<RecentMessage> decode_recent(const uint8_t* data, size_t size);
 std::optional<InputMessage> decode_input(const uint8_t* data, size_t size);
 std::optional<FrameMessage> decode_frame(const uint8_t* data, size_t size);
 std::optional<HashMessage> decode_hash(const uint8_t* data, size_t size);

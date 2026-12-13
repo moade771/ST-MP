@@ -24,7 +24,7 @@
 
 namespace netplay {
 
-/** Main menu > LAN Multiplayer: name, address, host or join. */
+/** Main menu > Network Multiplayer: name, address, host or join. */
 class NetMenu final : public Menu
 {
 public:
@@ -74,10 +74,11 @@ public:
 
 private:
   enum { MNID_CHOOSE_LEVEL = 1, MNID_START, MNID_READY, MNID_SEND, MNID_LEAVE, MNID_JOIN_GAME,
-         MNID_CHOOSE_CAMPAIGN };
+         MNID_CHOOSE_CAMPAIGN, MNID_INTERNET, MNID_COPY_CODE };
 
   Kind m_kind;
   bool m_ready;
+  bool m_internet;
   std::string m_chat;
 
 private:

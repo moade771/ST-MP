@@ -99,6 +99,7 @@ public:
   std::optional<int> netplay_start_when;
   bool netplay_auto_ready;
   bool netplay_auto_join;
+  bool netplay_internet;
   bool netplay_bot;
   std::optional<int> netplay_frames;
   std::optional<int> netplay_pause_at;

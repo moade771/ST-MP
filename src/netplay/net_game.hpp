@@ -30,6 +30,7 @@
 
 #include "math/fwd.hpp"
 #include "netplay/net_discovery.hpp"
+#include "netplay/net_internet.hpp"
 #include "netplay/net_messages.hpp"
 #include "netplay/net_session.hpp"
 
@@ -102,8 +103,16 @@ public:
     std::string result_file;        ///< Where to write the outcome
   };
 
-  /** Steps between pressing a button and it taking effect (~45 ms). */
-  static constexpr uint8_t INPUT_DELAY = 3;
+  /** Steps between pressing a button and it taking effect. The host picks it
+      from the worst ping when a game starts: 3 (~45 ms) is enough on a LAN,
+      and at 20 (300 ms) waiting now and then is better than more delay. */
+  static constexpr uint8_t MIN_INPUT_DELAY = 3;
+  static constexpr uint8_t MAX_INPUT_DELAY = 20;
+  /** Every step repeats this many frames. While stuck we repeat all that a
+      RecentMessage holds, which must cover every frame that can be on its way
+      (the input delay and a few more). */
+  static constexpr size_t STEP_REPEATS = 8;
+  static_assert(MAX_RECENT_FRAMES >= MAX_INPUT_DELAY + 4u, "repeats must cover the input delay");
   /** Clients send a checksum every this many frames. */
   static constexpr uint32_t HASH_INTERVAL = 30;
   /** Long network timeouts last from game start to this frame. */
@@ -114,7 +123,8 @@ public:
 
   /** Host a session on this machine. Local co-op players come along. */
   bool host(uint16_t port, const std::string& name);
-  /** Join a host. The result arrives later (see get_phase(), get_status_text()). */
+  /** Join a host by name, IP address, "address:port" or join code.
+      The result arrives later (see get_phase(), get_status_text()). */
   bool join(const std::string& address, uint16_t port, const std::string& name);
   /** Leave the session (and any game in progress). */
   void leave();
@@ -146,6 +156,12 @@ public:
   /** Host: whether others can find this game without typing the address. */
   bool is_discoverable() const { return m_responder.is_running(); }
 
+  // ---- Playing over the internet
+  /** Host: ask the router to let friends in from the internet, or stop. */
+  void set_internet(bool enabled);
+  /** How opening the router went: state, a line of text and the join code. */
+  const PortOpener& get_port_opener() const { return m_port_opener; }
+
   // ---- Lobby
   std::vector<LobbyPeer> get_lobby_peers() const;
   /** Host: pick the level everyone will play (a PhysFS path). */
@@ -172,6 +188,8 @@ public:
   /** True while a campaign (worldmap or one of its levels) is running. */
   bool is_campaign() const { return m_campaign; }
   void send_chat(const std::string& text);
+  /** Shows a line among the messages, on this machine only. */
+  void add_note(const std::string& text) { add_log(text); }
   const std::deque<std::string>& get_log() const { return m_log; }
   /** Changes whenever something shown in the lobby changes. */
   uint32_t get_revision() const { return m_revision; }
@@ -233,6 +251,9 @@ private:
   void host_drop_machine(uint8_t peer_id, const std::string& name);
   bool is_dropped(uint8_t peer_id, uint32_t frame) const;
   void remove_dropped_players();
+  uint8_t pick_input_delay();
+  void send_recent(size_t count);
+  void handle_recent(uint8_t from, const RecentMessage& msg);
   std::string player_label(int player_id) const;
   void draw_scores(DrawingContext& context) const;
   void draw_name_tags(DrawingContext& context) const;
@@ -317,8 +338,13 @@ private:
   GameSession* m_game_session; ///< Owned by the screen manager
   float m_saved_game_time;
   int m_saved_num_users;
+  std::deque<InputMessage> m_recent_inputs; ///< Client: what we sent last
+  uint32_t m_drop_count;     ///< PLAYER_DROPs sent (host) or received (client) this game
+  std::chrono::steady_clock::time_point m_recent_sent_at;
   bool m_stalled;
   std::chrono::steady_clock::time_point m_stall_start;
+  double m_stall_total_ms;   ///< This game: time spent waiting for inputs...
+  double m_stall_longest_ms; ///< ...and the longest single wait
   bool m_paused;             ///< The host froze the shared game
   std::string m_pause_detail; ///< Why the host paused (catch-up, etc.)
   bool m_saw_pause;          ///< Client: the host paused the game at least once
@@ -361,6 +387,8 @@ private:
   std::vector<uint32_t> m_bot_held;
   std::vector<int> m_bot_timer;
 
+  PortOpener m_port_opener;
+  PortOpener::State m_port_state; ///< As last reported in the log
   DiscoveryResponder m_responder;
   DiscoveryFinder m_finder;
   std::function<void()> m_search_listener;

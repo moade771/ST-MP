@@ -16,6 +16,7 @@
 #include "netplay/net_game.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include "netplay/state_hash.hpp"
 #include "netplay/sync_mode.hpp"
 #include "squirrel/squirrel_virtual_machine.hpp"
+#include "supertux/constants.hpp"
 #include "supertux/constants.hpp"
 #include "supertux/game_session.hpp"
 #include "supertux/globals.hpp"
@@ -153,7 +155,7 @@ NetGame::NetGame() :
   m_total_players(0),
   m_local_base(0),
   m_local_count(0),
-  m_input_delay(INPUT_DELAY),
+  m_input_delay(MIN_INPUT_DELAY),
   m_frame(0),
   m_dropped(),
   m_frames(),
@@ -169,8 +171,13 @@ NetGame::NetGame() :
   m_game_session(nullptr),
   m_saved_game_time(0.0f),
   m_saved_num_users(1),
+  m_recent_inputs(),
+  m_drop_count(0),
+  m_recent_sent_at(),
   m_stalled(false),
   m_stall_start(),
+  m_stall_total_ms(0.0),
+  m_stall_longest_ms(0.0),
   m_paused(false),
   m_pause_detail(),
   m_saw_pause(false),
@@ -203,6 +210,8 @@ NetGame::NetGame() :
   m_bot_rng(),
   m_bot_held(),
   m_bot_timer(),
+  m_port_opener(),
+  m_port_state(PortOpener::State::OFF),
   m_responder(),
   m_finder(),
   m_search_listener(),
@@ -235,8 +244,9 @@ NetGame::host(uint16_t port, const std::string& name)
 }
 
 bool
-NetGame::join(const std::string& address, uint16_t port, const std::string& name)
+NetGame::join(const std::string& address_text, uint16_t default_port, const std::string& name)
 {
+  const auto [address, port] = parse_host_address(address_text, default_port);
   leave();
   reset_lobby();
   m_session = std::make_unique<NetSession>();
@@ -252,8 +262,20 @@ NetGame::join(const std::string& address, uint16_t port, const std::string& name
 }
 
 void
+NetGame::set_internet(bool enabled)
+{
+  if (enabled && is_host() && is_connected())
+    m_port_opener.start(m_session->get_port());
+  else
+    m_port_opener.stop();
+  m_port_state = m_port_opener.get_state();
+  touch();
+}
+
+void
 NetGame::shutdown()
 {
+  m_port_opener.shutdown();
   // Called from ScreenManager::run() after every screen is gone. Releasing
   // the savegame here keeps its Squirrel tables from outliving the VM.
   m_game_session = nullptr;
@@ -283,6 +305,7 @@ NetGame::leave()
     m_session.reset();
   }
   m_responder.stop();
+  m_port_opener.stop();
 
   // During a game, restore_after_game() finishes the job once the game
   // screen is gone.
@@ -521,7 +544,7 @@ NetGame::start_game()
   start.seed = ((device() ^ static_cast<uint32_t>(std::time(nullptr))) & 0x7FFFFFFFu) | 1u;
   start.level_path = m_level_path;
   start.level_checksum = m_level_checksum;
-  start.input_delay = INPUT_DELAY;
+  start.input_delay = pick_input_delay();
   for (const auto& p : m_session->get_peers())
     start.slots.push_back({ p.info.id, p.info.local_players });
 
@@ -552,7 +575,7 @@ NetGame::begin_campaign(const std::string& worldmap_path)
   msg.worldmap_path = worldmap_path;
   msg.worldmap_checksum = *checksum;
   msg.seed = ((device() ^ static_cast<uint32_t>(std::time(nullptr))) & 0x7FFFFFFFu) | 1u;
-  msg.input_delay = INPUT_DELAY;
+  msg.input_delay = pick_input_delay();
   for (const auto& p : m_session->get_peers())
     msg.slots.push_back({ p.info.id, p.info.local_players });
 
@@ -692,7 +715,7 @@ NetGame::start_campaign_level(const std::string& level_path)
   start.seed = ((device() ^ static_cast<uint32_t>(std::time(nullptr))) & 0x7FFFFFFFu) | 1u;
   start.level_path = level_path;
   start.level_checksum = *checksum;
-  start.input_delay = INPUT_DELAY;
+  start.input_delay = pick_input_delay();
   start.slots = m_slots;
 
   // Remember where the host's Tux stood on the worldmap when the level
@@ -799,6 +822,14 @@ NetGame::pump()
   if (!m_session)
     return;
 
+  if (m_port_opener.get_state() != m_port_state)
+  {
+    m_port_state = m_port_opener.get_state();
+    const std::string text = m_port_opener.get_text();
+    if (!text.empty())
+      add_log(text);
+  }
+
   if (m_responder.is_running() && is_connected())
   {
     HostAnnouncement info;
@@ -866,6 +897,16 @@ NetGame::pump()
     add_log("Everyone is ready. The new player appears shortly.");
     touch();
   }
+
+  // While we wait nobody sends new frames, so keep repeating the last ones:
+  // the packet the others are waiting for may be the one that got lost.
+  if (m_stalled && std::chrono::steady_clock::now() - m_recent_sent_at >= std::chrono::milliseconds(15))
+    send_recent(MAX_RECENT_FRAMES);
+
+  // What arriving messages made us send (completed frames) should not wait
+  // for the next drawn frame.
+  if (m_session)
+    m_session->flush();
 
   // A stall longer than a couple of seconds is a bug; make it diagnosable.
   if (m_stalled && m_phase == Phase::PLAYING && !m_paused &&
@@ -995,6 +1036,11 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
         if (auto msg = decode_input(data.data(), data.size()))
           if (in_game())
             host_add_input(from, msg->frame, msg->masks);
+        break;
+
+      case MessageType::RECENT_INPUTS:
+        if (auto msg = decode_recent(data.data(), data.size()))
+          handle_recent(from, *msg);
         break;
 
       case MessageType::HASH:
@@ -1209,7 +1255,14 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
       }
       break;
 
+    case MessageType::RECENT_FRAMES:
+      if (auto msg = decode_recent(data.data(), data.size()))
+        handle_recent(from, *msg);
+      break;
+
     case MessageType::PLAYER_DROP:
+      if (in_game())
+        ++m_drop_count;
       if (auto msg = decode_player_drop(data.data(), data.size()))
         if (in_game() && !m_dropped.count(msg->peer_id) && msg->frame >= m_frame)
         {
@@ -1357,7 +1410,11 @@ NetGame::begin_game(const StartMessage& start, bool catch_up,
   m_hashes.clear();
   m_peer_hashes.clear();
   m_hashes_compared = 0;
+  m_recent_inputs.clear();
+  m_drop_count = 0;
   m_stalled = false;
+  m_stall_total_ms = 0.0;
+  m_stall_longest_ms = 0.0;
   m_paused = false;
   m_pause_detail.clear();
   m_saw_pause = false;
@@ -1868,11 +1925,95 @@ NetGame::host_drop_machine(uint8_t peer_id, const std::string& name)
   drop.peer_id = peer_id;
   drop.frame = frame;
   m_session->broadcast(CHANNEL_GAME, encode(drop));
+  ++m_drop_count;
   add_log(name + " left. The game goes on without them.");
 
   for (auto& [f, pending] : m_peer_hashes)
     pending.erase(peer_id);
   host_complete_frames();
+}
+
+uint8_t
+NetGame::pick_input_delay()
+{
+  // A client's buttons go to the host and come back merged into a frame, so
+  // the delay has to cover one full round trip, plus a step for jitter (two
+  // over the internet, where the ping varies more).
+  uint32_t ping = 0;
+  for (const auto& p : m_session->get_peers())
+    if (!p.is_self)
+      ping = std::max(ping, p.steady_ping_ms);
+
+  const float step_ms = 1000.0f / LOGICAL_FPS;
+  const int steps = static_cast<int>(std::ceil(static_cast<float>(ping) / step_ms)) + (ping > 45 ? 2 : 1);
+  const int delay = std::clamp(steps, static_cast<int>(MIN_INPUT_DELAY), static_cast<int>(MAX_INPUT_DELAY));
+  add_log("Ping " + std::to_string(ping) + " ms: buttons take effect after " +
+          std::to_string(static_cast<int>(static_cast<float>(delay) * step_ms)) + " ms.");
+  return static_cast<uint8_t>(delay);
+}
+
+void
+NetGame::send_recent(size_t count)
+{
+  // Only levels: the campaign map is a short walk driven by the host alone.
+  if (!m_session || m_phase != Phase::PLAYING)
+    return;
+  m_recent_sent_at = std::chrono::steady_clock::now();
+
+  RecentMessage msg;
+  msg.seed = m_start.seed;
+  if (is_host())
+  {
+    if (m_history.empty())
+      return;
+    msg.type = MessageType::RECENT_FRAMES;
+    msg.drops = m_drop_count;
+    auto it = m_history.end();
+    for (size_t i = 0; i < count && it != m_history.begin(); ++i)
+      --it;
+    msg.first_frame = it->first;
+    for (; it != m_history.end(); ++it)
+      msg.frames.push_back(it->second);
+    m_session->broadcast(CHANNEL_FAST, encode(msg));
+  }
+  else
+  {
+    if (m_recent_inputs.empty())
+      return;
+    msg.type = MessageType::RECENT_INPUTS;
+    const size_t first = m_recent_inputs.size() - std::min(count, m_recent_inputs.size());
+    msg.first_frame = m_recent_inputs[first].frame;
+    for (size_t i = first; i < m_recent_inputs.size(); ++i)
+      msg.frames.push_back(m_recent_inputs[i].masks);
+    m_session->send_to_host(CHANNEL_FAST, encode(msg));
+  }
+}
+
+void
+NetGame::handle_recent(uint8_t from, const RecentMessage& msg)
+{
+  // These can arrive late and in any order: ignore other games' leftovers.
+  if ((m_phase != Phase::PLAYING && m_phase != Phase::STARTING) || msg.seed != m_start.seed)
+    return;
+
+  for (size_t i = 0; i < msg.frames.size(); ++i)
+  {
+    const uint32_t frame = msg.first_frame + static_cast<uint32_t>(i);
+    if (is_host())
+    {
+      host_add_input(from, frame, msg.frames[i]);
+      continue;
+    }
+
+    // A PLAYER_DROP we have not seen yet may apply from one of these frames.
+    if (m_drop_count < msg.drops)
+      return;
+    int expected = m_total_players;
+    if (m_pending_slot_add && frame >= m_pending_slot_add->frame)
+      expected += m_pending_slot_add->local_players;
+    if (frame >= m_frame && static_cast<int>(msg.frames[i].size()) == expected)
+      m_frames.emplace(frame, msg.frames[i]);
+  }
 }
 
 bool
@@ -2030,9 +2171,17 @@ NetGame::can_step()
     m_stalled = true;
     m_stall_start = std::chrono::steady_clock::now();
   }
-  else if (ready)
+  else if (ready && m_stalled)
   {
     m_stalled = false;
+    // The very first wait is the others still loading the level.
+    if (m_frame > m_input_delay)
+    {
+      const double waited = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - m_stall_start).count();
+      m_stall_total_ms += waited;
+      m_stall_longest_ms = std::max(m_stall_longest_ms, waited);
+    }
   }
   return ready;
 }
@@ -2094,6 +2243,15 @@ NetGame::before_step()
     msg.frame = target;
     msg.masks = masks;
     m_session->send_to_host(CHANNEL_GAME, encode(msg));
+    m_recent_inputs.push_back(std::move(msg));
+    while (m_recent_inputs.size() > MAX_RECENT_FRAMES)
+      m_recent_inputs.pop_front();
+  }
+  if (!m_catchup_replaying)
+  {
+    // Send now instead of when the next frame is drawn: every ms counts.
+    send_recent(STEP_REPEATS);
+    m_session->flush();
   }
 
   remove_dropped_players();
@@ -2472,7 +2630,10 @@ NetGame::run_automation()
       coins += (i ? "/" : "") + std::to_string(m_player_coins[i]);
     const std::string tail = ", " + std::to_string(players) + " players in the level" +
                              (coins.empty() ? "" : ", coins " + coins) +
-                             (m_campaign ? ", campaign" : "");
+                             (m_campaign ? ", campaign" : "") +
+                             ", input delay " + std::to_string(static_cast<int>(m_input_delay)) +
+                             ", waited " + std::to_string(static_cast<int>(m_stall_total_ms)) +
+                             " ms (longest " + std::to_string(static_cast<int>(m_stall_longest_ms)) + " ms)";
     const std::string pause = is_host()
       ? ((a.pause_at > 0 && m_automation_pause_done) ? ", pause tested" : "")
       : (m_saw_pause ? ", pause seen" : "");
@@ -2825,6 +2986,7 @@ NetGame::begin_catch_up(const CatchUpBeginMessage& msg)
   m_dropped.clear();
   for (const auto& d : msg.drops)
     m_dropped[d.peer_id] = d.frame;
+  m_drop_count = static_cast<uint32_t>(msg.drops.size());
   m_catchup_joins = msg.joins;
   m_catchup_hash = msg.target_hash;
 

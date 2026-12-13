@@ -123,7 +123,7 @@ NetLobbyScreen::draw(Compositor& compositor)
   const float small_line = Resources::small_font->get_height() + 4.0f;
   float y = 40.0f;
 
-  context.color().draw_text(Resources::big_font, "LAN Multiplayer", Vector(left, y), ALIGN_LEFT, LAYER_GUI, TITLE_COLOR);
+  context.color().draw_text(Resources::big_font, "Network Multiplayer", Vector(left, y), ALIGN_LEFT, LAYER_GUI, TITLE_COLOR);
   y += Resources::big_font->get_height() + 10.0f;
 
   const NetSession* session = game.get_session();
@@ -132,6 +132,17 @@ NetLobbyScreen::draw(Compositor& compositor)
   context.color().draw_text(Resources::normal_font, game.get_status_text(), Vector(left, y), ALIGN_LEFT, LAYER_GUI,
                             bad ? BAD_COLOR : TEXT_COLOR);
   y += line * 1.5f;
+
+  const auto& internet = game.get_port_opener();
+  if (game.is_host() && internet.get_state() != PortOpener::State::OFF)
+  {
+    const bool open = internet.get_state() == PortOpener::State::OPEN;
+    const std::string code = internet.get_join_code();
+    context.color().draw_text(open ? Resources::normal_font : Resources::small_font,
+                              code.empty() ? internet.get_text() : "Join code: " + code, Vector(left, y), ALIGN_LEFT,
+                              LAYER_GUI, open ? GOOD_COLOR : DIM_COLOR);
+    y += line * 1.5f;
+  }
 
   // Players
   const auto peers = game.get_lobby_peers();

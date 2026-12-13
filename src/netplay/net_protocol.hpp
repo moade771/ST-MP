@@ -37,7 +37,7 @@ namespace netplay {
 constexpr uint16_t DEFAULT_PORT = 3474;
 
 /** Bump whenever the message format changes. Peers must match exactly. */
-constexpr uint32_t PROTOCOL_VERSION = 6;
+constexpr uint32_t PROTOCOL_VERSION = 7;
 
 /** Identifies a SuperTux netplay HELLO, to reject stray traffic. */
 constexpr uint32_t PROTOCOL_MAGIC = 0x504E5453; // "STNP"
@@ -57,7 +57,8 @@ enum Channel : uint8_t
   CHANNEL_CONTROL = 0, ///< Handshake, joins/leaves (reliable)
   CHANNEL_GAME = 1,    ///< Lockstep inputs, from Phase 2 (reliable)
   CHANNEL_CHAT = 2,    ///< Chat (reliable)
-  CHANNEL_COUNT = 3
+  CHANNEL_FAST = 3,    ///< Repeats of recent inputs (unordered, may get lost)
+  CHANNEL_COUNT = 4
 };
 
 enum class MessageType : uint8_t
@@ -102,7 +103,13 @@ enum class MessageType : uint8_t
   // navigates it; every machine simulates the same worldmap from the host's
   // navigation inputs. When the host enters a level, everyone plays it
   // lockstep and returns to the worldmap when it is over.
-  CAMPAIGN_WORLDMAP = 36   ///< host -> clients: load and drive this worldmap
+  CAMPAIGN_WORLDMAP = 36,  ///< host -> clients: load and drive this worldmap
+
+  // Phase 7: internet play. INPUT and FRAME are reliable and ordered, so one
+  // lost packet holds up everything behind it until it is sent again. These
+  // repeat the last few frames on CHANNEL_FAST to fill such gaps at once.
+  RECENT_INPUTS = 37,      ///< client -> host: our buttons for the last few frames
+  RECENT_FRAMES = 38       ///< host -> clients: everyone's buttons for the last few frames
 };
 
 /** True for the lobby and game messages that NetSession passes through. */
