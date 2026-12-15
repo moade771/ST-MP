@@ -1,97 +1,105 @@
-# SuperTux
+# SuperTux Multiplayer
 
-[![Windows](https://github.com/SuperTux/supertux/actions/workflows/windows.yml/badge.svg?branch=master)](https://github.com/SuperTux/supertux/actions/workflows/windows.yml?branch=master)
-[![MacOS](https://github.com/SuperTux/supertux/actions/workflows/macos.yml/badge.svg?branch=master)](https://github.com/SuperTux/supertux/actions/workflows/macos.yml?branch=master)
-[![GNU/Linux](https://github.com/SuperTux/supertux/actions/workflows/gnulinux.yml/badge.svg?branch=master)](https://github.com/SuperTux/supertux/actions/workflows/gnulinux.yml?branch=master)
-[![Android](https://github.com/SuperTux/supertux/actions/workflows/android.yml/badge.svg?branch=master)](https://github.com/SuperTux/supertux/actions/workflows/android.yml?branch=master)
-[![FreeBSD](https://github.com/SuperTux/supertux/actions/workflows/freebsd.yml/badge.svg?branch=master)](https://github.com/SuperTux/supertux/actions/workflows/freebsd.yml?branch=master)
-[![WebAssembly](https://github.com/SuperTux/supertux/actions/workflows/wasm.yml/badge.svg?branch=master)](https://github.com/SuperTux/supertux/actions/workflows/wasm.yml?branch=master)
-[![Github All Releases](https://img.shields.io/github/downloads/supertux/supertux/total.svg?maxAge=2592000)](https://github.com/SuperTux/supertux)
+A modified SuperTux with network play: play the campaign or any level
+together, each player on their own computer.
 
-SuperTux is a jump'n'run game with strong inspiration from the
-Super Mario Bros. games for the various Nintendo platforms.
+This is a mod of [SuperTux](https://github.com/SuperTux/supertux). It is not
+the official game. All game art, levels and music come from SuperTux and stay
+under their own licenses (see `LICENSE.txt` and the `data` folder).
 
-Run and jump through multiple worlds, fighting off enemies by jumping
-on them, bumping them from below or tossing objects at them, grabbing
-power-ups and other stuff on the way.
+![The lobby, with the level picture, chat and ready button](docs/netplay/lobby.png)
 
-![Screenshot](https://www.supertux.org/images/0_7_0/github_preview.png)
+![Three players in the same level](docs/netplay/game.png)
 
+## Download
 
-## Story: Penny gets captured!
+Get the newest test build from the
+[releases page](https://github.com/moade771/ST-MP/releases/latest).
 
-Tux and Penny were out having a nice picnic on the ice fields of
-Antarctica. Suddenly, a creature jumped from behind an ice bush, there
-was a flash, and Tux fell asleep!
+1. Download `SuperTux-Multiplayer-<date>.zip` and unzip the whole folder.
+2. Double-click `Play SuperTux.bat`.
+3. Everyone who plays with you needs this same build.
 
-When Tux wakes up, he finds that Penny is missing. Where she lay
-before now lies a letter:
->Tux, my arch enemy! I have captured your beautiful Penny and have
->taken her to my fortress. The path to my fortress is littered with my
->minions. Give up on the thought of trying to reclaim her, you haven't
->got a chance!
->
->-Nolok
+The build is for Windows 10 and 11, 64-bit. Windows may warn that it is
+unsigned.
 
-Tux looks and sees Nolok's fortress in the distance. Determined to
-save his beloved Penny, he begins his journey.
+## How to play
 
-## Installation
+### On the same network
 
-For major platforms, stable releases are built and available for download from
-[supertux.org](https://www.supertux.org/download.html) or alternatively directly
-from [GitHub](https://github.com/SuperTux/supertux/releases). You should be able
-to install these using default tools provided by your platform. On macOS, when
-Gatekeeper is enabled (default) it will refuse to open SuperTux. This is due to
-the lack of a signature on the application. If you wish to open SuperTux anyway
-without disabling the Gatekeeper feature entirely, you can open the application
-from the context menu (control click on the icon). macOS will then remember your
-choice the next time.
+1. The host opens **Network Multiplayer** > **Host a game** and picks a level
+   or a whole campaign.
+2. The others open **Network Multiplayer** and click the game in the list.
+3. Everyone presses **I'm ready!**, then the host presses **Start game**.
 
-## Documentation
+### Over the internet
 
-Important documentation for SuperTux is contained in multiple files.
-Please see them:
+You do not open ports and you do not change your router.
 
-* `INSTALL.md` - Requirements, compiling and installing.
-* `README.md` - This file
-* `NEWS.md` - Changes since the previous versions of SuperTux.
-* `LICENSE.txt` - The GNU General Public License, under whose terms SuperTux is
-licensed. (Most of the data subdirectory is also licensed under
-CC-by-SA)
-* `data/credits.stxt` - Credits for people that contributed to the creation of
-SuperTux. (You can view these in the game menu as well.)
+1. The host turns on **Internet play** in the lobby.
+2. A room code appears. The host presses **Copy** and sends the code to
+   friends.
+3. The others paste the code on the first multiplayer screen and press
+   **Join**.
 
+The game runs directly between the computers. To find each other, both sides
+ask public STUN servers for their own address and swap it, encrypted, through
+the public message service `ntfy.sh`. Players can see each other's public IP
+address, so give the code only to people you trust.
 
-## Playing the game
+If two routers are both strict (mobile internet, school or office networks), a
+direct connection is not possible. In that case ask someone else to host, or
+use a virtual network app.
 
-Both keyboards and joysticks/gamepads are supported. You can view/change the
-controls via **options > controls**. Basically, the only controls you will need
-to use in-game are the following: jump, duck, move left & right, do an action,
-and use the item pocket. An "action" allows you to pick up objects and use any
-powerup you have, such as shooting fireballs with the fire flower, or to fire
-ice pellets with the ice flower. The item pocket allows you to store a single
-additional item, which can be useful in dire situations.
+Windows Firewall: allow SuperTux when it asks. The game uses UDP port 3474, and
+UDP port 3475 to find games on the local network.
 
-Other useful keys include the Esc key, which is used to go to the menu
-or to go up a level in the menu. The menu can be navigated using the
-arrow keys or the mouse.
+## What this mod adds
 
-## Community
+- A lobby of its own: a snowy night scene where each player is a Tux. Players
+  drop in when they join, hop when they are ready, and show what they say in
+  speech bubbles.
+- LAN play: the host is found automatically, no address to type.
+- Internet play with room codes: no port forwarding, no router settings.
+- Chat in the lobby and in the game. Press Esc in a game for chat, pause and
+  leave.
+- Level picker with worlds, search and a picture of the level you point at.
+- New players can join a level that is already running.
+- The campaign worldmap runs on every machine and stays in step. The host
+  sends its solved and perfect levels, so a campaign keeps its progress
+  between games.
+- Input delay is set from the measured ping, so slow connections do not stall
+  the game.
 
-In case you need help, feel free to reach out using the following means:
+## Build from source
 
-* **IRC:** [#supertux](ircs://irc.libera.chat/#supertux) on
-  [Libera Chat](https://libera.chat) hosts most of the discussions between
-  developers. Also, real-time support can be provided here. If you don't know
-  how to use an IRC client, you access the channel using a web-based
-  [client](https://kiwiirc.com/nextclient/irc.libera.chat:+6697/?nick=Guest?#supertux).
-  Please stay around after asking questions, otherwise you will be disconnected
-  and might miss potential answers.
-* **[Forum](https://groups.f-hub.org/supertux):** The SuperTux
-  community is also active on the forum, the discussions range from feature
-  proposals to support questions. In particular, most community-contributed
-  add-ons are published there, so this is worth checking.
-* **Social Media:** Mostly on [Twitter](https://twitter.com/supertux_team) at
-  the moment.
-* **Discord:** Also, you can join our [Discord server](https://discord.com/invite/AcvtHWz) to get in touch with us.
+The mod uses the same build as SuperTux. See `INSTALL.md` for the tools you
+need, then:
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target supertux2
+```
+
+To check the netplay code without playing, run:
+
+```sh
+supertux2 --netplay-selftest --datadir data
+```
+
+## Known limits
+
+- Every player must run the same build. The network protocol changed, so an
+  old build cannot join.
+- A direct connection can fail between two strict routers.
+- Progress is kept per computer, in that computer's SuperTux save profile.
+
+## Problems
+
+The game writes a log to `%APPDATA%\SuperTux\supertux2\console.err` on
+Windows. Send that file when you report a problem.
+
+## License
+
+The code is under the GNU General Public License version 3 or later. See
+`LICENSE.txt`. The data files keep their own licenses.
