@@ -17,6 +17,8 @@
 
 #include "video/sdl/sdl_screen_renderer.hpp"
 
+#include <cmath>
+
 #include <SDL3/SDL_render.h>
 
 #include "math/rect.hpp"
@@ -68,13 +70,27 @@ SDLScreenRenderer::start_draw()
   const Rect& viewport = m_video_system.get_viewport().get_rect();
   const Vector& scale = m_video_system.get_viewport().get_scale();
 
-  SDL_Rect sdl_viewport = viewport.to_sdl();
-
-  // SetViewport() works in scaled screen coordinates, so we have to
-  // reset it to 1.0, 1.0 to get meaningful results
-  SDL_SetRenderScale(m_renderer, 1.0f, 1.0f);
-  SDL_SetRenderViewport(m_renderer, &sdl_viewport);
+  // SDL3 multiplies the viewport by the render scale, also when the scale is
+  // set after the viewport. So the viewport has to be given in scaled
+  // coordinates, or a letterboxed picture ends up too small and off-center.
   SDL_SetRenderScale(m_renderer, scale.x, scale.y);
+  if (viewport.left == 0 && viewport.top == 0)
+  {
+    // No borders (the viewport is always centered): use the whole window.
+    SDL_SetRenderViewport(m_renderer, nullptr);
+  }
+  else
+  {
+    // Round the size up, so that no unpainted line is left at the edges. The
+    // small margin keeps float errors from adding a whole unit.
+    const float margin = 0.01f;
+    SDL_Rect sdl_viewport;
+    sdl_viewport.x = static_cast<int>(std::lround(static_cast<float>(viewport.left) / scale.x));
+    sdl_viewport.y = static_cast<int>(std::lround(static_cast<float>(viewport.top) / scale.y));
+    sdl_viewport.w = static_cast<int>(std::ceil(static_cast<float>(viewport.get_width()) / scale.x - margin));
+    sdl_viewport.h = static_cast<int>(std::ceil(static_cast<float>(viewport.get_height()) / scale.y - margin));
+    SDL_SetRenderViewport(m_renderer, &sdl_viewport);
+  }
 
   SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 255);
   SDL_RenderClear(m_renderer);
