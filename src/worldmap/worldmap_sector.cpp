@@ -153,7 +153,9 @@ WorldMapSector::setup()
   // No need to play music in that case.
   LevelTile* level = at_object<LevelTile>();
   if(level && level->is_auto_play() && !level->is_solved())
+  {
     return;
+  }
 
   auto& music_object = get_singleton_by_type<MusicObject>();
   music_object.play_music(MusicType::LEVEL_MUSIC);

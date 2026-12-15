@@ -551,11 +551,7 @@ ScreenManager::has_pending_fadeout() const
 void
 ScreenManager::handle_screen_switch()
 {
-  if (has_pending_fadeout())
-  {
-    // wait till the fadeout is completed before switching screens
-  }
-  else
+  if (!has_pending_fadeout())
   {
     m_screen_fade.reset();
 

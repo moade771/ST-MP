@@ -30,8 +30,10 @@
 #include "math/vector.hpp"
 #include "object/camera.hpp"
 #include "object/player.hpp"
+#include "physfs/util.hpp"
 #include "netplay/state_hash.hpp"
 #include "netplay/sync_mode.hpp"
+#include "squirrel/squirrel_util.hpp"
 #include "squirrel/squirrel_virtual_machine.hpp"
 #include "supertux/constants.hpp"
 #include "supertux/constants.hpp"
@@ -51,8 +53,11 @@
 #include "video/font.hpp"
 #include "video/layer.hpp"
 #include "video/video_system.hpp"
+#include "worldmap/direction.hpp"
+#include "worldmap/level_tile.hpp"
 #include "worldmap/tux.hpp"
 #include "worldmap/worldmap.hpp"
+#include "worldmap/worldmap_sector.hpp"
 
 namespace netplay {
 
@@ -108,6 +113,52 @@ file_checksum(const std::string& path)
   if (!ok)
     return std::nullopt;
   return hash;
+}
+
+/** Worldmaps are ".stwm" files. Levels are not, so this tells a campaign
+    selection apart from a level selection. */
+bool
+is_worldmap_path(const std::string& path)
+{
+  return path.size() > 5 && path.compare(path.size() - 5, 5, ".stwm") == 0;
+}
+
+/** The worldmap keeps the levels of a map under
+    worlds[<map>][<sector>]["levels"]. Savegame::get_worldmap_state() only
+    looks for the older layout (worlds[<map>]["levels"]) and finds nothing, so
+    read the sector table here. */
+void
+read_campaign_progress(Savegame& saved, const std::string& worldmap_path,
+                       std::vector<std::string>& solved,
+                       std::vector<std::string>& perfect)
+{
+  try
+  {
+    ssq::VM& vm = SquirrelVirtualMachine::current()->get_vm();
+    const std::string name = physfsutil::realpath(worldmap_path);
+
+    ssq::Table world = vm.findTable("state").findTable("worlds").findTable(name.c_str());
+    if (world.hasEntry("sector"))
+      world = world.findTable(world.get<std::string>("sector").c_str());
+
+    ssq::Table levels = world.findTable("levels");
+    for (const auto& key : levels.getKeys())
+    {
+      ssq::Table level = levels.findTable(key.c_str());
+      bool is_solved = false;
+      if (!level.get("solved", is_solved) || !is_solved)
+        continue;
+      solved.push_back(key);
+      bool is_perfect = false;
+      if (level.get("perfect", is_perfect) && is_perfect)
+        perfect.push_back(key);
+    }
+  }
+  catch (const std::exception& err)
+  {
+    log_warning << "Netplay: could not read the saved campaign progress: "
+                << err.what() << std::endl;
+  }
 }
 
 void
@@ -619,6 +670,11 @@ NetGame::start_game()
     return false;
   }
 
+  // The campaign worldmap was picked: start it as a campaign, not as a level,
+  // which would put the players inside the map.
+  if (is_worldmap_path(m_level_path))
+    return begin_campaign(m_level_path);
+
   std::random_device device;
   StartMessage start;
   start.seed = ((device() ^ static_cast<uint32_t>(std::time(nullptr))) & 0x7FFFFFFFu) | 1u;
@@ -650,6 +706,15 @@ NetGame::begin_campaign(const std::string& worldmap_path)
     return false;
   }
 
+  // World 3 and World 4 are still empty placeholders in the data: their
+  // worldmap files have no sectors (and no levels). Don't send players into
+  // a campaign that cannot be stood in.
+  if (!worldmap::WorldMap::has_sectors(worldmap_path))
+  {
+    add_log("That world has no campaign levels yet.");
+    return false;
+  }
+
   std::random_device device;
   CampaignWorldmapMessage msg;
   msg.worldmap_path = worldmap_path;
@@ -658,6 +723,24 @@ NetGame::begin_campaign(const std::string& worldmap_path)
   msg.input_delay = pick_input_delay();
   for (const auto& p : m_session->get_peers())
     msg.slots.push_back({ p.info.id, p.info.local_players });
+
+  // Send the progress the host saved earlier, so every machine starts from
+  // the same map: the same levels marked solved, on all machines. The list
+  // kept in memory (from the last campaign in this session) is newer than the
+  // file, so use it first and fall back to the file after a restart.
+  m_savegame.reset();
+  if (!m_campaign_solved_levels.empty() || !m_campaign_perfect_levels.empty())
+  {
+    msg.solved_levels = m_campaign_solved_levels;
+    msg.perfect_levels = m_campaign_perfect_levels;
+  }
+  else
+  {
+    auto saved = Savegame::from_current_profile("netplay");
+    read_campaign_progress(*saved, worldmap_path, msg.solved_levels, msg.perfect_levels);
+  }
+  log_info << "Netplay: campaign progress has " << msg.solved_levels.size()
+           << " solved level(s)." << std::endl;
 
   m_campaign = true;
   m_level_path = worldmap_path;
@@ -753,7 +836,11 @@ NetGame::enter_campaign(const CampaignWorldmapMessage& msg)
   gameRandom.seed(static_cast<int>(msg.seed));
   graphicsRandom.seed(0);
 
+  // Start with a clean table: the progress that matters comes from the host
+  // in the start message, not from this machine's own savegame. Lives and
+  // coins start fresh for this game.
   m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(), "netplay");
+  m_savegame->clear_state_table();
   m_savegame->get_player_status().reset(m_total_players);
 
   m_session->set_patient(true);
@@ -769,9 +856,25 @@ NetGame::enter_campaign(const CampaignWorldmapMessage& msg)
     add_log("Could not load the campaign worldmap: " + std::string(err.what()));
     m_notice = "The campaign worldmap could not be loaded.";
     m_campaign = false;
+    m_savegame.reset();
     m_phase = m_session ? Phase::LOBBY : Phase::NONE;
+    if (m_session)
+    {
+      m_session->set_patient(false);
+      if (is_host())
+      {
+        m_session->set_accepting_joins(true);
+        host_broadcast_lobby();
+      }
+    }
     return;
   }
+
+  // The worldmap applies the host's progress after its own setup (it has no
+  // sector yet at this point), see on_worldmap_setup().
+  m_campaign_solved_levels = msg.solved_levels;
+  m_campaign_perfect_levels = msg.perfect_levels;
+  m_campaign_progress_pending = true;
 
   add_log("Campaign started: " + msg.worldmap_path);
   touch();
@@ -896,6 +999,11 @@ NetGame::pump()
     }
   }
 
+  // Release a savegame kept for a worldmap that is being torn down, now that
+  // the worldmap has saved its state and is gone.
+  if (m_savegame && m_phase == Phase::LOBBY && !worldmap::WorldMap::current())
+    m_savegame.reset();
+
   if (m_finder.is_running())
     m_finder.poll();
 
@@ -927,6 +1035,10 @@ NetGame::pump()
   }
 
   run_automation();
+
+  // Host: keep the campaign map frames ready before can_step() asks for one.
+  // pump() runs once per drawn frame, even when no step is allowed.
+  host_fill_campaign_frames();
 
   // Periodic catch-up status broadcast keeps the paused clients informed.
   if (is_host() && m_catchup_active)
@@ -1107,8 +1219,10 @@ NetGame::handle_message(uint8_t from, const std::vector<uint8_t>& data)
         break;
 
       case MessageType::INPUT:
+        // On the campaign worldmap the host alone determines the inputs; a
+        // client's input only matters inside a level.
         if (auto msg = decode_input(data.data(), data.size()))
-          if (in_game())
+          if (m_phase == Phase::PLAYING)
             host_add_input(from, msg->frame, msg->masks);
         break;
 
@@ -1571,7 +1685,11 @@ NetGame::begin_game(const StartMessage& start, bool catch_up,
   // A world name, because an empty one means "title screen", where only the
   // first player is created. Nothing is saved under it.
   if (!m_savegame)
+  {
     m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(), "netplay");
+    // Same as above: a bare Savegame has no state table until this is called.
+    m_savegame->clear_state_table();
+  }
   // In a campaign the coins/tuxdolls carry over between levels, so only
   // reset the player status when we are not resuming a campaign.
   if (!m_campaign)
@@ -1661,8 +1779,62 @@ NetGame::on_back_in_lobby()
 }
 
 void
+NetGame::on_worldmap_setup(worldmap::WorldMap& worldmap)
+{
+  if (!m_campaign || !m_campaign_progress_pending)
+    return;
+  m_campaign_progress_pending = false;
+
+  // The map has loaded whatever this machine saved itself. Replace that with
+  // the host's list and start Tux on the start tile, so every machine has the
+  // same map: the same levels marked done, Tux in the same place.
+  worldmap::WorldMapSector& sector = worldmap.get_sector();
+  sector.move_to_spawnpoint(DEFAULT_SPAWNPOINT_NAME);
+  worldmap::Tux& tux = sector.get_tux();
+  tux.sync_state(tux.get_tile_pos(), worldmap::Direction::NONE);
+
+  auto is_listed = [](const std::vector<std::string>& list, const std::string& name) {
+    return std::find(list.begin(), list.end(), name) != list.end();
+  };
+  for (auto& level : sector.get_objects_by_type<worldmap::LevelTile>())
+  {
+    const bool solved = is_listed(m_campaign_solved_levels, level.get_level_filename());
+    level.set_solved(solved);
+    level.set_perfect(solved && is_listed(m_campaign_perfect_levels, level.get_level_filename()));
+    level.update_sprite_action();
+  }
+
+  worldmap.save_state();
+}
+
+void
+NetGame::capture_campaign_progress()
+{
+  worldmap::WorldMap* map = worldmap::WorldMap::current();
+  if (!map)
+    return;
+
+  std::vector<std::string> solved;
+  std::vector<std::string> perfect;
+  for (auto& level : map->get_sector().get_objects_by_type<worldmap::LevelTile>())
+  {
+    if (!level.is_solved())
+      continue;
+    solved.push_back(level.get_level_filename());
+    if (level.is_perfect())
+      perfect.push_back(level.get_level_filename());
+  }
+  m_campaign_solved_levels = std::move(solved);
+  m_campaign_perfect_levels = std::move(perfect);
+}
+
+void
 NetGame::on_worldmap_leave(worldmap::WorldMap& worldmap)
 {
+  // Called both when a level covers the map and when the map is popped, so
+  // this is the last moment to keep the progress for the next campaign.
+  capture_campaign_progress();
+
   if (!m_campaign || is_host() || !m_campaign_worldmap_pending)
     return;
 
@@ -1719,6 +1891,10 @@ NetGame::restore_after_game()
         m_history[f] = m_frames[f];
     }
 
+    // Keep the progress the map shows now, in case the save file does not
+    // have it (the next campaign sends this list).
+    capture_campaign_progress();
+
     m_campaign_end_pending = false;
     m_campaign_worldmap_pending = false;
     m_phase = Phase::CAMPAIGN;
@@ -1743,7 +1919,23 @@ NetGame::restore_after_game()
   g_game_time = m_saved_game_time + std::max(0.0f, g_game_time);
 
   m_game_session = nullptr;
-  m_savegame.reset();
+
+  // A campaign worldmap may still be on the screen stack below us, and it
+  // saves its state when it is popped. Keep the savegame alive until then;
+  // pump() releases it once the worldmap is gone.
+  if (!worldmap::WorldMap::current())
+    m_savegame.reset();
+
+  // A campaign is not a level: do not leave its worldmap selected in the
+  // lobby. "Start game" would then load the worldmap as a level and spawn
+  // the players into the map.
+  if (is_worldmap_path(m_level_path))
+  {
+    m_level_path.clear();
+    m_level_title.clear();
+    m_level_checksum = 0;
+  }
+
   if (m_session)
     m_session->set_patient(false);
   m_frames.clear();
@@ -2169,6 +2361,46 @@ NetGame::on_desync(uint32_t frame, const std::string& who)
   end_game("The game went out of sync with " + who + " (frame " + std::to_string(frame) + ").");
 }
 
+void
+NetGame::host_fill_campaign_frames()
+{
+  // The worldmap Tux is driven by player 0, i.e. the host. Client inputs
+  // cannot move anything on the map, so the host does not wait for them: it
+  // generates each frame from its own input and zeros for everyone else.
+  // This runs outside the step too, because can_step() asks for a frame
+  // before before_step() gets a chance to make one.
+  if (!is_host() || !m_session || m_phase != Phase::CAMPAIGN)
+    return;
+
+  std::vector<uint32_t> masks;
+  for (int i = 0; i < m_local_count; ++i)
+    masks.push_back(sample_local_mask(i));
+
+  const uint32_t last = m_frame + m_input_delay;
+  for (uint32_t frame = m_frame; frame <= last; ++frame)
+  {
+    if (m_frames.count(frame))
+      continue;
+    // Do not generate the frame where new players appear before the addition
+    // is applied: it would go out with the wrong size.
+    if (m_pending_slot_add && frame >= m_pending_slot_add->frame)
+      break;
+
+    FrameMessage full;
+    full.frame = frame;
+    full.masks.assign(static_cast<size_t>(m_total_players), 0u);
+    for (size_t i = 0; i < masks.size(); ++i)
+    {
+      const size_t dst = static_cast<size_t>(m_local_base) + i;
+      if (dst < full.masks.size())
+        full.masks[dst] = masks[i];
+    }
+    m_frames[frame] = full.masks;
+    m_history[frame] = full.masks;
+    m_session->broadcast(CHANNEL_GAME, encode(full));
+  }
+}
+
 bool
 NetGame::can_step()
 {
@@ -2217,11 +2449,17 @@ NetGame::can_step()
     // frame 0 from the same worldmap state.
     ScreenManager* screens = ScreenManager::current();
     worldmap::WorldMap* worldmap = worldmap::WorldMap::current();
-    if (!screens || !worldmap || !screens->is_top_screen(worldmap) || screens->has_pending_actions())
+    const bool on_top = screens && worldmap && screens->is_top_screen(worldmap);
+    if (!screens || !worldmap || !on_top || screens->has_pending_actions())
       return false;
 
     if (m_automation.max_frames > 0 && m_frame >= m_automation.max_frames)
       return false;
+
+    // The host makes its own map frames. Doing it here, and not only in
+    // before_step(), is what keeps a step from waiting for a frame that no
+    // machine will ever send.
+    host_fill_campaign_frames();
     return m_frames.count(m_frame) != 0;
   }
   else if (m_phase != Phase::PLAYING)
@@ -2302,7 +2540,13 @@ NetGame::before_step()
   for (int i = 0; i < m_local_count; ++i)
     masks.push_back(sample_local_mask(i));
 
-  if (is_host())
+  if (m_phase == Phase::CAMPAIGN)
+  {
+    // Host: make the map frames from our own input (see the helper). Clients
+    // receive these frames from the host and send nothing back.
+    host_fill_campaign_frames();
+  }
+  else if (is_host())
   {
     host_add_input(HOST_PEER_ID, target, masks);
   }
@@ -3233,24 +3477,35 @@ NetGame::add_slot_and_players(const SlotAddMessage& msg, bool record_join)
   if (m_game_session && m_game_session->has_current_sector())
   {
     const std::string& sector_name = m_game_session->get_current_sector().get_name();
-    bool same_sector = (msg.sector.empty() || sector_name == msg.sector);
+    // An empty sector means the host could not find a safe place when the
+    // addition was scheduled (for example, the player joined on the worldmap).
+    // Never treat that as "sector 0,0" - that is a corner of the level, which
+    // is often solid ground or a pit. Pick a fresh position in the level we
+    // are in now instead.
+    bool have_position = !msg.sector.empty() && sector_name == msg.sector;
     Vector pos(msg.x, msg.y);
-    if (!same_sector)
+    if (!have_position)
+      have_position = m_game_session->get_join_spawn_position(pos);
+
+    if (have_position)
     {
-      // Fallback: put them near an existing player.
-      for (const Player* p : m_game_session->get_current_sector().get_players())
-        if (p->is_alive())
-        {
-          pos = p->get_pos();
-          break;
-        }
+      for (int id = old_total; id < old_total + msg.local_players; ++id)
+      {
+        // on_player_added() queues the Tux in the sector; spawn it right away
+        // through the reference, before the queue is flushed.
+        if (Player* added = m_game_session->on_player_added(id))
+          added->multiplayer_spawn_at(pos);
+      }
     }
-    for (int id = old_total; id < old_total + msg.local_players; ++id)
+    else
     {
-      // on_player_added() queues the Tux in the sector; spawn it right away
-      // through the reference, before the queue is flushed.
-      if (Player* added = m_game_session->on_player_added(id))
-        added->multiplayer_spawn_at(pos);
+      // There is no checkpoint, spawnpoint or living player to use. Add the
+      // players dead instead of putting them in the level's top-left corner;
+      // they can respawn on a teammate once one is available.
+      for (int id = old_total; id < old_total + msg.local_players; ++id)
+        m_game_session->on_player_added(id);
+      add_log("No safe spawn position for " + peer_name(msg.peer_id) +
+              "; holding the new players until they can respawn.");
     }
   }
 

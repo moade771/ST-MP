@@ -298,6 +298,8 @@ test_protocol(Report& r)
   campaign.seed = 123456789;
   campaign.input_delay = 3;
   campaign.slots = { { 0, 2 }, { 7, 1 } };
+  campaign.solved_levels = { "level1.stl", "level2.stl" };
+  campaign.perfect_levels = { "level1.stl" };
   const auto campaign_bytes = encode(campaign);
   const auto campaign_back = decode_campaign_worldmap(campaign_bytes.data(), campaign_bytes.size());
   r.check(campaign_back && campaign_back->worldmap_path == campaign.worldmap_path &&
@@ -306,7 +308,9 @@ test_protocol(Report& r)
             campaign_back->input_delay == campaign.input_delay &&
             campaign_back->slots.size() == 2 &&
             campaign_back->slots[0].peer_id == 0 && campaign_back->slots[0].local_players == 2 &&
-            campaign_back->slots[1].peer_id == 7 && campaign_back->slots[1].local_players == 1,
+            campaign_back->slots[1].peer_id == 7 && campaign_back->slots[1].local_players == 1 &&
+            campaign_back->solved_levels == campaign.solved_levels &&
+            campaign_back->perfect_levels == campaign.perfect_levels,
           "CAMPAIGN_WORLDMAP round-trips");
 
   CatchUpFailedMessage failed;

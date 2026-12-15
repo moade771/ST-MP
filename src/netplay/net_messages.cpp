@@ -793,6 +793,12 @@ encode(const CampaignWorldmapMessage& msg)
     w.u8(slot.peer_id);
     w.u8(slot.local_players);
   }
+  w.u16(static_cast<uint16_t>(msg.solved_levels.size()));
+  for (const auto& path : msg.solved_levels)
+    w.str(path);
+  w.u16(static_cast<uint16_t>(msg.perfect_levels.size()));
+  for (const auto& path : msg.perfect_levels)
+    w.str(path);
   return w.data();
 }
 
@@ -816,6 +822,18 @@ decode_campaign_worldmap(const uint8_t* data, size_t size)
     slot.peer_id = r->u8();
     slot.local_players = r->u8();
   }
+  const uint16_t solved_count = r->u16();
+  if (solved_count > MAX_LEVELS_PER_WORLDMAP)
+    return std::nullopt;
+  msg.solved_levels.resize(solved_count);
+  for (auto& path : msg.solved_levels)
+    path = r->str(MAX_LEVEL_PATH_LENGTH);
+  const uint16_t perfect_count = r->u16();
+  if (perfect_count > MAX_LEVELS_PER_WORLDMAP)
+    return std::nullopt;
+  msg.perfect_levels.resize(perfect_count);
+  for (auto& path : msg.perfect_levels)
+    path = r->str(MAX_LEVEL_PATH_LENGTH);
   return finish(*r, std::move(msg));
 }
 

@@ -75,6 +75,32 @@ WorldMap::WorldMap(const std::string& filename, Savegame& savegame,
   load(filename, savegame, force_sector, force_spawnpoint);
 }
 
+bool
+WorldMap::has_sectors(const std::string& filename)
+{
+  try
+  {
+    auto doc = ReaderDocument::from_file(physfsutil::realpath(filename));
+    auto root = doc.get_root();
+    if (root.get_name() != "supertux-level")
+      return false;
+
+    auto mapping = root.get_mapping();
+    auto iter = mapping.get_iter();
+    while (iter.next())
+    {
+      if (iter.get_key() == "sector")
+        return true;
+    }
+  }
+  catch (const std::exception& err)
+  {
+    log_warning << "Could not inspect worldmap '" << filename << "': " << err.what() << std::endl;
+  }
+
+  return false;
+}
+
 void
 WorldMap::load(const std::string& filename, Savegame& savegame,
                const std::string& force_sector, const std::string& force_spawnpoint)
@@ -118,6 +144,11 @@ WorldMap::load(const std::string& filename, Savegame& savegame,
       add_sector(WorldMapSectorParser::from_reader(*this, iter.as_mapping()));
   }
 
+  // A worldmap without sectors has no place to put Tux or start a level from.
+  // Refuse it here instead of dereferencing a missing first sector later.
+  if (m_sectors.empty())
+    throw std::runtime_error("Worldmap '" + filename + "' has no sectors.");
+
   /** Force the initial sector, if provided */
   if (!force_sector.empty())
   {
@@ -140,6 +171,11 @@ WorldMap::setup()
 
   load_state();
   m_sector->setup();
+
+  // Netplay campaign: now that the map exists, apply the host's saved
+  // progress and start position (one-shot, at campaign start only).
+  if (netplay::NetGame::get().is_campaign())
+    netplay::NetGame::get().on_worldmap_setup(*this);
 
   /** Force the initial spawnpoint, if provided */
   if (!m_force_spawnpoint.empty())

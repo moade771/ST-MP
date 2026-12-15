@@ -46,6 +46,9 @@ public:
   WorldMap(const std::string& filename, Savegame& savegame,
            const std::string& force_sector = "", const std::string& force_spawnpoint = "");
 
+  /** Whether the worldmap contains at least one sector to stand in. */
+  static bool has_sectors(const std::string& filename);
+
   void setup() override;
   void leave() override;
 

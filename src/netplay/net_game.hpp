@@ -208,6 +208,13 @@ public:
   void leave_game();
   /** Called by the lobby screen when it comes back on top after a game. */
   void on_back_in_lobby();
+  /** Called by the worldmap after its setup: apply the campaign's saved
+      progress once the map exists. */
+  void on_worldmap_setup(worldmap::WorldMap& worldmap);
+
+  /** Remembers which levels the current campaign map has solved. */
+  void capture_campaign_progress();
+
   /** Called by the worldmap just before it saves its state as a level covers it. */
   void on_worldmap_leave(worldmap::WorldMap& worldmap);
   /** Draws "waiting for..." and similar over the game. */
@@ -253,6 +260,8 @@ private:
   uint32_t bot_mask(int local_index);
   void host_add_input(uint8_t peer_id, uint32_t frame, const std::vector<uint32_t>& masks);
   void host_complete_frames();
+  /** Host: fills the campaign worldmap frames it is about to simulate. */
+  void host_fill_campaign_frames();
   void host_drop_machine(uint8_t peer_id, const std::string& name);
   bool is_dropped(uint8_t peer_id, uint32_t frame) const;
   void remove_dropped_players();
@@ -317,6 +326,10 @@ private:
   bool m_campaign_end_pending;               ///< Leaving a campaign: pop the worldmap once it is on top
   bool m_campaign_return_pending;            ///< Test: report once the worldmap is back and settled
   bool m_campaign_worldmap_pending;          ///< Client: snap the map Tux when the level covers it
+  /// Host's solved levels, waiting for the worldmap to finish its setup.
+  std::vector<std::string> m_campaign_solved_levels;
+  std::vector<std::string> m_campaign_perfect_levels;
+  bool m_campaign_progress_pending = false;
   float m_campaign_worldmap_x;               ///< Host's map Tux tile when the level started
   float m_campaign_worldmap_y;
   uint8_t m_campaign_worldmap_back;

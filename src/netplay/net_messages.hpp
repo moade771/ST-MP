@@ -48,6 +48,8 @@ std::string game_end_reason_to_string(GameEndReason reason);
 constexpr size_t MAX_LEVEL_PATH_LENGTH = 512;
 constexpr size_t MAX_LEVEL_TITLE_LENGTH = 128;
 constexpr size_t MAX_GAME_PLAYERS = 32;
+/** Most levels one worldmap can hold (a sanity limit for the wire). */
+constexpr size_t MAX_LEVELS_PER_WORLDMAP = 512;
 
 struct LobbyPeerState
 {
@@ -245,6 +247,11 @@ struct CampaignWorldmapMessage
   uint32_t seed = 0;           ///< RNG seed shared by the campaign
   uint8_t input_delay = 3;
   std::vector<GameSlot> slots; ///< Machines in player order
+  /// Levels the host has solved already (saved from earlier campaigns). Every
+  /// machine marks these on its map, so all start from the same map state and
+  /// the progress is not lost.
+  std::vector<std::string> solved_levels;
+  std::vector<std::string> perfect_levels;
 };
 
 struct CatchUpFailedMessage
