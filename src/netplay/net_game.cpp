@@ -16,6 +16,7 @@
 #include "netplay/net_game.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
@@ -123,15 +124,31 @@ is_worldmap_path(const std::string& path)
   return path.size() > 5 && path.compare(path.size() - 5, 5, ".stwm") == 0;
 }
 
+/** Every campaign has a savegame of its own: starting one begins with an empty
+    state table, which would wipe the others if they shared a file. A guest
+    plays with the host's progress, so that goes to a separate file and the
+    progress of the games this machine hosted stays as it is. */
+std::string
+campaign_save_name(const std::string& worldmap_path, bool host)
+{
+  std::string name = host ? "netplay" : "netplay-guest";
+  const std::string path = physfsutil::realpath(worldmap_path);
+  for (const char c : path.substr(0, path.rfind('.')))
+    name += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+  return name;
+}
+
 /** The worldmap keeps the levels of a map under
     worlds[<map>][<sector>]["levels"]. Savegame::get_worldmap_state() only
     looks for the older layout (worlds[<map>]["levels"]) and finds nothing, so
     read the sector table here. */
 void
-read_campaign_progress(Savegame& saved, const std::string& worldmap_path,
-                       std::vector<std::string>& solved,
-                       std::vector<std::string>& perfect)
+read_campaign_progress(const std::string& save_name, const std::string& worldmap_path,
+                       std::set<std::string>& solved,
+                       std::set<std::string>& perfect)
 {
+  // Loading puts the saved table in the "state" table of the VM.
+  const auto saved = Savegame::from_current_profile(save_name);
   try
   {
     ssq::VM& vm = SquirrelVirtualMachine::current()->get_vm();
@@ -148,11 +165,15 @@ read_campaign_progress(Savegame& saved, const std::string& worldmap_path,
       bool is_solved = false;
       if (!level.get("solved", is_solved) || !is_solved)
         continue;
-      solved.push_back(key);
+      solved.insert(key);
       bool is_perfect = false;
       if (level.get("perfect", is_perfect) && is_perfect)
-        perfect.push_back(key);
+        perfect.insert(key);
     }
+  }
+  catch (const ssq::NotFoundException&)
+  {
+    // This file has nothing about this campaign.
   }
   catch (const std::exception& err)
   {
@@ -313,6 +334,15 @@ NetGame::join(const std::string& address_text, uint16_t default_port, const std:
     m_internet.join_room(*room);
     connect_internet();
     return true;
+  }
+  if (looks_like_room_code(address_text))
+  {
+    // One letter is off: say so, instead of looking for a computer by that name.
+    if (m_session->prepare_join(name, local_players))
+      m_session->fail_join("This room code is not right. Check it for a typing mistake, or copy and paste it.");
+    else
+      add_log(m_session->get_error());
+    return false;
   }
   if (!m_session->join(address, port, name, local_players))
   {
@@ -724,21 +754,19 @@ NetGame::begin_campaign(const std::string& worldmap_path)
   for (const auto& p : m_session->get_peers())
     msg.slots.push_back({ p.info.id, p.info.local_players });
 
-  // Send the progress the host saved earlier, so every machine starts from
-  // the same map: the same levels marked solved, on all machines. The list
-  // kept in memory (from the last campaign in this session) is newer than the
-  // file, so use it first and fall back to the file after a restart.
+  // Send the progress this machine knows of, so every machine starts from the
+  // same map: the same levels marked solved. A solved level stays solved, so
+  // simply join everything there is about this campaign: this session, the
+  // games hosted here, the games joined from here, and the single file that
+  // older versions used.
   m_savegame.reset();
-  if (!m_campaign_solved_levels.empty() || !m_campaign_perfect_levels.empty())
-  {
-    msg.solved_levels = m_campaign_solved_levels;
-    msg.perfect_levels = m_campaign_perfect_levels;
-  }
-  else
-  {
-    auto saved = Savegame::from_current_profile("netplay");
-    read_campaign_progress(*saved, worldmap_path, msg.solved_levels, msg.perfect_levels);
-  }
+  CampaignProgress progress = m_campaign_progress[physfsutil::realpath(worldmap_path)];
+  for (const auto& save_name : { campaign_save_name(worldmap_path, true),
+                                 campaign_save_name(worldmap_path, false),
+                                 std::string("netplay") })
+    read_campaign_progress(save_name, worldmap_path, progress.solved, progress.perfect);
+  msg.solved_levels.assign(progress.solved.begin(), progress.solved.end());
+  msg.perfect_levels.assign(progress.perfect.begin(), progress.perfect.end());
   log_info << "Netplay: campaign progress has " << msg.solved_levels.size()
            << " solved level(s)." << std::endl;
 
@@ -839,7 +867,8 @@ NetGame::enter_campaign(const CampaignWorldmapMessage& msg)
   // Start with a clean table: the progress that matters comes from the host
   // in the start message, not from this machine's own savegame. Lives and
   // coins start fresh for this game.
-  m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(), "netplay");
+  m_savegame = std::make_unique<Savegame>(ProfileManager::current()->get_current_profile(),
+                                          campaign_save_name(msg.worldmap_path, is_host()));
   m_savegame->clear_state_table();
   m_savegame->get_player_status().reset(m_total_players);
 
@@ -1814,18 +1843,15 @@ NetGame::capture_campaign_progress()
   if (!map)
     return;
 
-  std::vector<std::string> solved;
-  std::vector<std::string> perfect;
+  CampaignProgress& progress = m_campaign_progress[physfsutil::realpath(map->get_filename())];
   for (auto& level : map->get_sector().get_objects_by_type<worldmap::LevelTile>())
   {
     if (!level.is_solved())
       continue;
-    solved.push_back(level.get_level_filename());
+    progress.solved.insert(level.get_level_filename());
     if (level.is_perfect())
-      perfect.push_back(level.get_level_filename());
+      progress.perfect.insert(level.get_level_filename());
   }
-  m_campaign_solved_levels = std::move(solved);
-  m_campaign_perfect_levels = std::move(perfect);
 }
 
 void

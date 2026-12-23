@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <random>
 
@@ -212,6 +213,21 @@ decode_room_code(const std::string& text)
   if (count != CODE_LENGTH || (bits & 127) != check_bits(bits >> 7))
     return std::nullopt;
   return bits >> 7;
+}
+
+bool
+looks_like_room_code(const std::string& text)
+{
+  const size_t start = text.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos)
+    return false;
+  const std::string code = text.substr(start, text.find_last_not_of(" \t\r\n") - start + 1);
+  if (code.size() != 14)
+    return false;
+  for (size_t i = 0; i < code.size(); ++i)
+    if (i == 4 || i == 9 ? code[i] != '-' : !std::isalnum(static_cast<unsigned char>(code[i])))
+      return false;
+  return true;
 }
 
 // ------------------------------------------------------------- Encryption
@@ -583,6 +599,7 @@ struct MeetingPoint::Shared
   std::vector<std::string> to_send;
   std::vector<std::string> received;
   std::optional<std::vector<RawAddress>> stun_servers;
+  std::string problem;
 
   bool is_stopping() const
   {
@@ -593,6 +610,13 @@ struct MeetingPoint::Shared
   {
     const std::lock_guard<std::mutex> lock(mutex);
     connected = value;
+    if (value)
+      problem.clear();
+  }
+  void set_problem(const std::string& value)
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    problem = value;
   }
 };
 
@@ -711,10 +735,24 @@ on_listen_data(char* data, size_t size, size_t count, void* user)
   return listener.buffer.size() > MAX_LINE ? 0 : size * count;
 }
 
+/** Keeps the start of the service's reply, which explains a refusal. */
 size_t
-ignore_data(char*, size_t size, size_t count, void*)
+keep_reply(char* data, size_t size, size_t count, void* user)
 {
+  auto& reply = *static_cast<std::string*>(user);
+  if (reply.size() < 200)
+    reply.append(data, std::min(size * count, 200 - reply.size()));
   return size * count;
+}
+
+std::string
+describe_refusal(long status)
+{
+  if (status == 429)
+    return "The service that connects room codes is limiting this internet connection. Wait a few minutes and try "
+           "again, or join by address.";
+  return "The service that connects room codes refused the request (error " + std::to_string(status) +
+         "). Try again later, or join by address.";
 }
 
 CURL*
@@ -753,6 +791,7 @@ run_meeting(MeetingPoint::Shared& shared)
   Listener listener{ shared, "" };
   CURL* listening = nullptr;
   std::vector<CURL*> sending;
+  std::map<CURL*, std::string> replies;
   auto listen_at = RawClock::now();
   auto retry_wait = seconds(1);
 
@@ -784,7 +823,9 @@ run_meeting(MeetingPoint::Shared& shared)
         continue;
       curl_easy_setopt(request, CURLOPT_HTTPHEADER, headers);
       curl_easy_setopt(request, CURLOPT_COPYPOSTFIELDS, message.c_str());
-      curl_easy_setopt(request, CURLOPT_WRITEFUNCTION, ignore_data);
+      curl_easy_setopt(request, CURLOPT_FAILONERROR, 0L); // The reply says what is wrong.
+      curl_easy_setopt(request, CURLOPT_WRITEFUNCTION, keep_reply);
+      curl_easy_setopt(request, CURLOPT_WRITEDATA, &replies[request]);
       curl_easy_setopt(request, CURLOPT_TIMEOUT, 10L);
       curl_multi_add_handle(multi, request);
       sending.push_back(request);
@@ -799,8 +840,12 @@ run_meeting(MeetingPoint::Shared& shared)
         continue;
       CURL* handle = done->easy_handle;
       const CURLcode result = done->data.result;
+      long status = 0;
+      curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
       if (handle == listening)
       {
+        if (status >= 400)
+          shared.set_problem(describe_refusal(status));
         bool was_connected;
         {
           const std::lock_guard<std::mutex> lock(shared.mutex);
@@ -810,13 +855,27 @@ run_meeting(MeetingPoint::Shared& shared)
         retry_wait = was_connected ? seconds(1) : std::min(retry_wait * 2, seconds(30));
         listen_at = RawClock::now() + retry_wait;
         listening = nullptr;
-        log_warning << "Netplay: the meeting point hung up (" << curl_easy_strerror(result) << "), trying again" << std::endl;
+        log_warning << "Netplay: the meeting point hung up (" << curl_easy_strerror(result) << ", HTTP status " << status << "), trying again" << std::endl;
       }
       else
       {
         sending.erase(std::remove(sending.begin(), sending.end(), handle), sending.end());
         if (result != CURLE_OK)
+        {
           log_warning << "Netplay: a message to the meeting point was lost (" << curl_easy_strerror(result) << ")" << std::endl;
+        }
+        else if (status >= 400)
+        {
+          std::string reply = replies[handle];
+          std::replace_if(reply.begin(), reply.end(), [](char c) { return c < ' ' || c > '~'; }, ' ');
+          log_warning << "Netplay: the meeting point refused a message (HTTP status " << status << "): " << reply << std::endl;
+          shared.set_problem(describe_refusal(status));
+        }
+        else
+        {
+          shared.set_problem("");
+        }
+        replies.erase(handle);
       }
       curl_multi_remove_handle(multi, handle);
       curl_easy_cleanup(handle);
@@ -947,6 +1006,15 @@ MeetingPoint::take_messages()
     if (auto message = open_message(m_key, text))
       out.push_back(std::move(*message));
   return out;
+}
+
+std::string
+MeetingPoint::get_problem() const
+{
+  if (!m_shared)
+    return "";
+  const std::lock_guard<std::mutex> lock(m_shared->mutex);
+  return m_shared->problem;
 }
 
 std::optional<std::vector<RawAddress>>
@@ -1127,7 +1195,14 @@ InternetLink::update_host(RawClock::time_point now, uint16_t local_port)
           "work for everyone; if it does not, let a friend host."
         : "Friends can join with the code " + encode_room_code(m_room));
     else if (now - m_started_at > SETUP_TIMEOUT)
-      set(State::FAILED, NO_INTERNET); // Keeps trying.
+    {
+      const std::string problem = m_meeting.get_problem();
+      set(State::FAILED, problem.empty() ? NO_INTERNET : problem); // Keeps trying.
+    }
+  }
+  else if (const std::string problem = m_meeting.get_problem(); !problem.empty())
+  {
+    set(State::OPEN, "A friend may be unable to join with the code. " + problem);
   }
 
   m_answered.erase(std::remove_if(m_answered.begin(), m_answered.end(),
@@ -1185,7 +1260,8 @@ InternetLink::update_client(RawClock::time_point now, uint16_t local_port)
 
   if (now - m_started_at > ASK_TIMEOUT)
   {
-    set(State::FAILED, m_meeting.is_connected()
+    const std::string problem = m_meeting.get_problem();
+    set(State::FAILED, !problem.empty() ? problem : m_meeting.is_connected()
       ? "No lobby answered to this code. Check the code, and that the host's lobby is open with internet play on."
       : NO_INTERNET);
     return;

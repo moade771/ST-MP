@@ -537,6 +537,8 @@ test_room_codes(Report& r)
           ++missed;
       }
   r.check(missed == 0, "every single mistyped character is noticed");
+  r.check(looks_like_room_code(" " + code + "\n") && !looks_like_room_code("192.168.100.55") &&
+          !looks_like_room_code("DESKTOP-ABC123"), "a mistyped code is told apart from an address");
   r.check(!decode_room_code("192.168.1.5") && !decode_room_code("example.org") && !decode_room_code(""),
           "addresses are not taken for codes");
 

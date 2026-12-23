@@ -37,7 +37,7 @@ namespace netplay {
 constexpr uint16_t DEFAULT_PORT = 3474;
 
 /** Bump whenever the message format changes. Peers must match exactly. */
-constexpr uint32_t PROTOCOL_VERSION = 8;
+constexpr uint32_t PROTOCOL_VERSION = 9;
 
 /** Identifies a SuperTux netplay HELLO, to reject stray traffic. */
 constexpr uint32_t PROTOCOL_MAGIC = 0x504E5453; // "STNP"

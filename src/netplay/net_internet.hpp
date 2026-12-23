@@ -70,6 +70,8 @@ std::string encode_room_code(uint64_t room);
 /** Undoes encode_room_code(). Forgives case, spaces, dashes and lookalike
     characters, and notices a mistyped character. */
 std::optional<uint64_t> decode_room_code(const std::string& text);
+/** Whether the text is written like a code (ABCD-EFGH-JKMN), right or wrong. */
+bool looks_like_room_code(const std::string& text);
 
 using Digest = std::array<uint8_t, 32>;
 Digest sha256(const std::vector<uint8_t>& data);
@@ -173,6 +175,8 @@ public:
   const Digest& get_key() const { return m_key; }
   void send(const std::vector<uint8_t>& message);
   std::vector<std::vector<uint8_t>> take_messages();
+  /** Why the service refused the last message, for the player. Empty if it did not. */
+  std::string get_problem() const;
   /** The STUN servers, once their names were looked up. */
   std::optional<std::vector<RawAddress>> get_stun_servers() const;
 

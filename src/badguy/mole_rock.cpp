@@ -57,7 +57,9 @@ MoleRock::initialize()
 {
   m_physic.set_velocity(initial_velocity);
 
-  int num = graphicsRandom.rand(1, static_cast<int>(m_sprite->get_actions_count()) + 1);
+  // The variants have different hitboxes, so this is gameplay, not decoration:
+  // with graphicsRandom every machine in a network game gets another rock.
+  int num = gameRandom.rand(1, static_cast<int>(m_sprite->get_actions_count()) + 1);
   set_action("variant-" + std::to_string(num));
 }
 

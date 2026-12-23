@@ -329,6 +329,14 @@ private:
   /// Host's solved levels, waiting for the worldmap to finish its setup.
   std::vector<std::string> m_campaign_solved_levels;
   std::vector<std::string> m_campaign_perfect_levels;
+  struct CampaignProgress
+  {
+    std::set<std::string> solved;
+    std::set<std::string> perfect;
+  };
+  /// What was solved since the program started, by worldmap file. Level names
+  /// repeat between campaigns ("intro.stl"), so these must stay apart.
+  std::map<std::string, CampaignProgress> m_campaign_progress;
   bool m_campaign_progress_pending = false;
   float m_campaign_worldmap_x;               ///< Host's map Tux tile when the level started
   float m_campaign_worldmap_y;
