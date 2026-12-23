@@ -157,7 +157,9 @@ Sprite::update() const
   if (s_drawing > 0)
     return;
 
-  const float dt = m_last_ticks > 0.f ? g_game_time - m_last_ticks : 0.f;
+  // Zero is a valid start: the clock of a network game begins at 0 when the
+  // level loads. It also jumps back then, which must not rewind animations.
+  const float dt = std::max(0.f, g_game_time - m_last_ticks);
   m_last_ticks = g_game_time;
   advance(dt, m_frame, m_frameidx, m_animation_loops);
 
@@ -207,8 +209,7 @@ Sprite::display_frame() const
   float frame = m_frame;
   int frameidx = m_frameidx;
   int loops = m_animation_loops;
-  if (m_last_ticks > 0.f)
-    advance(g_game_time - m_last_ticks, frame, frameidx, loops);
+  advance(std::max(0.f, g_game_time - m_last_ticks), frame, frameidx, loops);
   return std::clamp(frameidx, 0, get_frames() - 1);
 }
 
